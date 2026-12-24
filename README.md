@@ -1,0 +1,80 @@
+# KirraDisk — disk, ZFS & Btrfs manager for Linux
+
+**One place for disks, pools, ZFS and Btrfs on any Linux server — no limitations, no subscription.**
+
+KirraDisk is the standalone disk-management app from [KirraNAS OS](https://github.com/KirraSyncAU/KirraNAS),
+for people who already run Debian/Ubuntu, Fedora/RHEL or Arch and want a friendly,
+safe web UI for storage — without replacing their OS.
+
+![KirraDisk dashboard](docs/screenshot-dashboard.svg)
+![KirraDisk ZFS Manager](docs/screenshot-zfs.svg)
+
+## Features
+
+- **Disk Manager** — model/serial/size, partitions (create/delete), format
+  ext4/btrfs/xfs/ntfs/vfat, mount/unmount, fsck, **SMART health, temperature,
+  power-on hours**, SMART short/long tests, whole-disk wipe. System disk protected.
+- **Pool Wizard** — guided btrfs / ZFS / ext4 pool creation: Single, Mirror,
+  RAIDZ1/RAID5, RAID10. Compression on by default (btrfs zstd:3, ZFS lz4),
+  optional ZFS AES-256-GCM encryption. Typed confirmation before formatting.
+- **ZFS Manager** — pool health/errors/fragmentation/last scrub, scrub
+  scheduling, datasets (compression/quota/recordsize/atime), snapshots with
+  schedule + keep-count retention, clone, rollback, destroy.
+- **Btrfs Manager** — subvolumes, readonly snapshots with schedule/retention/
+  rollback, per-subvolume compression + defrag, quotas, scrub/balance
+  scheduling, device add/remove/replace, send/receive replication.
+- **Help built in** — searchable how-to + troubleshooting in the portal.
+- **Security** — PAM host login (your Linux account), only root/sudo/wheel may
+  make changes, login lockout, 12-hour sessions, audit log, HTTPS self-signed
+  on LAN, no shell injection (argv-only commands, allowlist validation).
+- **Single file, stdlib only** — `app.py`, Python 3.9+, no pip packages.
+
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KirraSyncAU/KirraDisk/main/install.sh | sudo bash
+```
+
+Then open `https://<server-ip>:8769/` and sign in with your Linux
+username/password. Accept the self-signed certificate warning once.
+
+The installer detects your distro family and installs tools
+(smartmontools, gdisk, btrfs-progs, ZFS where available):
+
+| Distro | ZFS note |
+|---|---|
+| Debian/Ubuntu | `zfsutils-linux` (enable contrib on Debian if needed) |
+| Fedora/RHEL | OpenZFS repo required — installer prints the link |
+| Arch | archzfs repo required — installer prints the link |
+
+Uninstall: `sudo bash install.sh --uninstall` (keeps `/opt/kirradisk` data).
+
+## Try the demo (no install, nothing changed)
+
+```bash
+python3 app.py --demo --port 8769
+# open http://127.0.0.1:8769/  login demo / demo
+```
+
+## Safety
+
+- Test with spare/throwaway disks first.
+- Formatting, wiping, destroying and rollback always need you to **type the
+  disk/pool/snapshot name** to confirm.
+- The system disk cannot be wiped, partitioned or formatted from KirraDisk.
+- Snapshots live on the same pool — keep an off-site backup
+  ([KirraBackup & Sync](https://github.com/KirraSyncAU/kirrabackup)).
+
+## KirraDisk or KirraNAS?
+
+KirraDisk = storage management for your existing Linux.
+[KirraNAS OS](https://github.com/KirraSyncAU/KirraNAS) = the full NAS operating
+system (shares, apps, SSO, backup, remote access) with KirraDisk built in.
+
+## About KirraSyncAU
+
+KirraSyncAU builds open, secure, subscription-free software. KirraDisk is led
+by founder Rasel Mahmud — concept, product vision and project management —
+with development executed by Ashi and Arizrah as part of the KirraSyncAU team.
+
+MIT licensed. Upstream tools (OpenZFS, Btrfs, smartmontools) credited, never forked.

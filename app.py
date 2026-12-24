@@ -1,0 +1,1010 @@
+#!/usr/bin/env python3
+"""KirraDisk — standalone disk, ZFS and Btrfs manager for Linux.
+
+Single-file Python standard-library web app extracted from KirraNAS OS.
+Runs on Debian/Ubuntu, Fedora/RHEL and Arch. Port 8769, PAM host login.
+Concept, idea and project management — Rasel Mahmud (KirraSyncAU).
+Developed by Ashi and Arizrah, AI development assistants, as a team.
+"""
+import argparse, ctypes, grp, hashlib, hmac, html, json, os, platform, pwd, re
+import secrets, shlex, shutil, socket, ssl, subprocess, sys, threading, time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+VERSION = "0.1.0"
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = Path(os.environ.get("KIRRADISK_CONFIG", ROOT / "config.json"))
+AUDIT_PATH = Path(os.environ.get("KIRRADISK_AUDIT", ROOT / "audit.log"))
+DEMO = False
+SESSIONS = {}
+FAILURES = {}
+LOCK = threading.Lock()
+
+DISK_RE = re.compile(r"^(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$")
+PART_RE = re.compile(r"^(?:sd[a-z]+\d+|hd[a-z]+\d+|vd[a-z]+\d+|xvd[a-z]+\d+|nvme\d+n\d+p\d+|mmcblk\d+p\d+)$")
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+ZFS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*$")
+ZFS_SNAP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*@[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+PATH_RE = re.compile(r"^/(?:srv|mnt|home|media)(?:/[A-Za-z0-9_.-]+)*$")
+SIZE_RE = re.compile(r"^\d+(?:\.\d+)?[KMGT]?$")
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if n < 1024 or unit == "PB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except Exception:
+        return default
+
+def save_json(path, data):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+def config():
+    if DEMO:
+        return {"admin": {"username": "demo"}, "pools": []}
+    return load_json(CONFIG_PATH, {"pools": []})
+
+def audit(action, detail=""):
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {action} {detail}\n"
+    if DEMO:
+        return
+    try:
+        with open(AUDIT_PATH, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+def run(argv, timeout=60, inp=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=inp)
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except FileNotFoundError:
+        return 127, "", f"{argv[0]} is not installed"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]} timed out"
+
+PKG_HINT = {"zpool": "zfsutils-linux (Debian/Ubuntu) / zfs (Fedora/Arch)",
+            "zfs": "zfsutils-linux (Debian/Ubuntu) / zfs (Fedora/Arch)",
+            "mkfs.btrfs": "btrfs-progs", "btrfs": "btrfs-progs",
+            "sgdisk": "gdisk", "smartctl": "smartmontools",
+            "mkfs.ntfs": "ntfs-3g", "mkfs.xfs": "xfsprogs"}
+
+def run_steps(steps, action, detail):
+    """Run argv steps (never shell). Demo simulates and shows commands."""
+    if DEMO:
+        return {"ok": True, "message": "DEMO simulated: " + " && ".join(
+            " ".join(shlex.quote(a) for a in s) for s in steps)}
+    if os.geteuid() != 0:
+        return {"ok": False, "error": "KirraDisk service is not running as root — disk changes need root."}
+    audit(action, detail)
+    out = []
+    for step in steps:
+        rc, so, se = run(step, timeout=1800)
+        if rc == 127:
+            return {"ok": False, "error": f"'{step[0]}' is not installed. Install {PKG_HINT.get(step[0], step[0])} first."}
+        out.append((so + se).strip())
+        if rc != 0:
+            return {"ok": False, "message": ("\n".join(x for x in out if x))[:3000]}
+    run(["partprobe"], timeout=30)
+    return {"ok": True, "message": ("\n".join(x for x in out if x) or "Done")[:3000]}
+
+# ---------------------------------------------------------------- auth (PAM)
+def pam_authenticate(username, password, service="kirradisk"):
+    try:
+        libpam = ctypes.CDLL("libpam.so.0")
+        libc = ctypes.CDLL("libc.so.6")
+        libc.calloc.restype = ctypes.c_void_p
+        libc.strdup.restype = ctypes.c_void_p
+    except OSError:
+        return None
+    class PamMessage(ctypes.Structure):
+        _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+    class PamResponse(ctypes.Structure):
+        _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+    conv_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.POINTER(PamMessage)),
+        ctypes.POINTER(ctypes.POINTER(PamResponse)), ctypes.c_void_p)
+    def _conv(num_msg, msg, resp, _appdata):
+        raw = libc.calloc(num_msg, ctypes.sizeof(PamResponse))
+        if not raw:
+            return 19
+        responses = ctypes.cast(raw, ctypes.POINTER(PamResponse))
+        for i in range(num_msg):
+            text = password.encode() if msg[i].contents.msg_style == 1 else b""
+            responses[i].resp = ctypes.cast(libc.strdup(text), ctypes.c_char_p)
+            responses[i].resp_retcode = 0
+        resp[0] = responses
+        return 0
+    class PamConv(ctypes.Structure):
+        _fields_ = [("conv", conv_type), ("appdata_ptr", ctypes.c_void_p)]
+    conv = PamConv(conv_type(_conv), None)
+    handle = ctypes.c_void_p()
+    if libpam.pam_start(service.encode(), username.encode(),
+                        ctypes.byref(conv), ctypes.byref(handle)) != 0:
+        return None
+    try:
+        if libpam.pam_authenticate(handle, 0) != 0:
+            return False
+        return libpam.pam_acct_mgmt(handle, 0) == 0
+    finally:
+        libpam.pam_end(handle, 0)
+
+def host_role(username):
+    if username == "root":
+        return "admin"
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        return None
+    groups = {g.gr_name for g in grp.getgrall() if username in g.gr_mem}
+    try:
+        groups.add(grp.getgrgid(pw.pw_gid).gr_name)
+    except KeyError:
+        pass
+    return "admin" if groups & {"sudo", "wheel", "admin"} else "user"
+
+def hash_pw(pw, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+    return {"salt": salt, "hash": digest}
+
+def check_pw(pw, rec):
+    try:
+        return hmac.compare_digest(hash_pw(pw, rec["salt"])["hash"], rec["hash"])
+    except Exception:
+        return False
+
+def authenticate(username, password):
+    """Return (role, source) or (None, None). Demo: demo/demo admin."""
+    if DEMO:
+        return ("admin", "demo") if (username, password) == ("demo", "demo") else (None, None)
+    role = host_role(username)
+    if role:
+        result = pam_authenticate(username, password)
+        if result:
+            return role, "host"
+        if result is False:
+            return None, None
+    rec = config().get("admin")
+    if rec and username == rec.get("username") and rec.get("hash") and check_pw(password, rec):
+        return "admin", "portal"
+    return None, None
+
+# ---------------------------------------------------------------- discovery
+DEMO_DISKS = [
+    {"name": "sda", "size": "512 GB", "size_bytes": 512110190592, "model": "Samsung SSD 980",
+     "serial": "S64DEMO1", "type": "disk", "fstype": "", "mountpoint": "", "in_use": "system disk",
+     "smart": {"health": "PASSED", "temp_c": 36, "power_on_hours": 5210}},
+    {"name": "sdb", "size": "4.0 TB", "size_bytes": 4000787030016, "model": "WD Red Plus",
+     "serial": "WD-DEMO2", "type": "disk", "fstype": "zfs_member", "mountpoint": "", "in_use": "zfs pool tank",
+     "smart": {"health": "PASSED", "temp_c": 34, "power_on_hours": 12340}},
+    {"name": "sdc", "size": "4.0 TB", "size_bytes": 4000787030016, "model": "WD Red Plus",
+     "serial": "WD-DEMO3", "type": "disk", "fstype": "zfs_member", "mountpoint": "", "in_use": "zfs pool tank",
+     "smart": {"health": "PASSED", "temp_c": 35, "power_on_hours": 12338}},
+    {"name": "sdd", "size": "2.0 TB", "size_bytes": 2000398934016, "model": "Seagate IronWolf",
+     "serial": "ZA-DEMO4", "type": "disk", "fstype": "", "mountpoint": "", "in_use": "",
+     "smart": {"health": "PASSED", "temp_c": 33, "power_on_hours": 4100}},
+]
+
+def _mounts():
+    out = {}
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0].startswith("/dev/"):
+                out[parts[0][5:]] = (parts[1], parts[2])
+    except OSError:
+        pass
+    return out
+
+def detect_disks():
+    if DEMO:
+        return [dict(d) for d in DEMO_DISKS]
+    rc, so, _ = run(["lsblk", "-J", "-b", "-o",
+                     "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,LABEL,MODEL,SERIAL"], timeout=20)
+    try:
+        devices = json.loads(so)["blockdevices"]
+    except Exception:
+        return []
+    mounts = _mounts()
+    root_dev = ""
+    for dev, (mp, _fs) in mounts.items():
+        if mp == "/":
+            root_dev = re.sub(r"(p?\d+)$", "", dev)
+    disks = []
+    for d in devices:
+        if d.get("type") != "disk":
+            continue
+        name = d.get("name", "")
+        in_use = ""
+        if name == root_dev:
+            in_use = "system disk"
+        elif d.get("fstype") in ("zfs_member", "btrfs", "linux_raid_member", "LVM2_member"):
+            in_use = d["fstype"].replace("_member", "") + " member"
+        elif any((c.get("mountpoints") or [None])[0] for c in d.get("children") or []):
+            in_use = "mounted partitions"
+        disks.append({"name": name, "size": fmt_bytes(d.get("size") or 0),
+                      "size_bytes": d.get("size") or 0, "model": (d.get("model") or "").strip(),
+                      "serial": (d.get("serial") or "").strip(), "type": "disk",
+                      "fstype": d.get("fstype") or "", "mountpoint": "", "in_use": in_use,
+                      "smart": {}})
+    return disks
+
+def disk_detail(name):
+    if not DISK_RE.match(name or ""):
+        return {"ok": False, "error": "invalid disk name"}
+    if DEMO:
+        base = next((dict(d) for d in DEMO_DISKS if d["name"] == name), {"name": name})
+        base["partitions"] = [
+            {"name": name + "1", "size": "512 MB", "fstype": "vfat", "mountpoint": "/boot/efi", "label": "EFI"},
+            {"name": name + "2", "size": "100 GB", "fstype": "ext4", "mountpoint": "", "label": "data"}]
+        return base
+    rc, so, _ = run(["lsblk", "-J", "-b", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,LABEL",
+                     "/dev/" + name], timeout=20)
+    try:
+        dev = json.loads(so)["blockdevices"][0]
+    except Exception:
+        return {"ok": False, "error": f"disk /dev/{name} not found"}
+    parts = [{"name": c.get("name"), "size": fmt_bytes(c.get("size") or 0),
+              "fstype": c.get("fstype") or "", "label": c.get("label") or "",
+              "mountpoint": next((m for m in (c.get("mountpoints") or []) if m), "")}
+             for c in dev.get("children") or []]
+    smart = {}
+    if shutil.which("smartctl"):
+        _rc, so, _se = run(["smartctl", "-H", "-A", "-j", "/dev/" + name], timeout=30)
+        try:
+            sj = json.loads(so)
+            smart = {"health": "PASSED" if sj.get("smart_status", {}).get("passed") else "check",
+                     "temp_c": sj.get("temperature", {}).get("current"),
+                     "power_on_hours": sj.get("power_on_time", {}).get("hours"),
+                     "model": sj.get("model_name"), "serial": sj.get("serial_number")}
+        except Exception:
+            smart = {}
+    return {"name": name, "size": fmt_bytes(dev.get("size") or 0),
+            "fstype": dev.get("fstype") or "", "partitions": parts, "smart": smart}
+
+def is_system_disk(name):
+    return any(d["name"] == name and d.get("in_use") == "system disk" for d in detect_disks())
+
+def list_pools():
+    if DEMO:
+        return [{"name": "tank", "fs": "zfs", "mountpoint": "/srv/tank", "mounted": True,
+                 "disks": ["sdb", "sdc"], "health": "ONLINE", "capacity": "18%"},
+                {"name": "photos", "fs": "btrfs", "mountpoint": "/srv/photos", "mounted": True,
+                 "disks": ["sdd"], "health": "OK", "capacity": "42%"}]
+    pools = []
+    if shutil.which("zpool"):
+        _rc, so, _ = run(["zpool", "list", "-H", "-o", "name,health,capacity"], timeout=20)
+        for line in so.splitlines():
+            f = line.split()
+            if len(f) >= 3:
+                pools.append({"name": f[0], "fs": "zfs", "health": f[1], "capacity": f[2],
+                              "mountpoint": "/" + f[0], "mounted": True, "disks": []})
+    for dev, (mp, fs) in _mounts().items():
+        if fs == "btrfs" and mp.startswith(("/srv/", "/mnt/", "/media/")):
+            pools.append({"name": Path(mp).name, "fs": "btrfs", "health": "OK", "capacity": "",
+                          "mountpoint": mp, "mounted": True, "disks": [re.sub(r"(p?\d+)$", "", dev)]})
+    seen, out = set(), []
+    for p in pools:
+        if (p["fs"], p["name"]) not in seen:
+            seen.add((p["fs"], p["name"])); out.append(p)
+    return out
+
+def overview():
+    disks = detect_disks()
+    return {"version": VERSION, "demo": DEMO, "hostname": socket.gethostname(),
+            "distro": distro_name(), "arch": platform.machine(),
+            "root": os.geteuid() == 0, "disks": disks, "pools": list_pools(),
+            "tools": {t: (True if DEMO else bool(shutil.which(t))) for t in
+                      ("zpool", "zfs", "btrfs", "sgdisk", "smartctl", "lsblk")}}
+
+def distro_name():
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return platform.system()
+
+# ---------------------------------------------------------------- disk actions
+def disk_action(form):
+    action, disk, part = form.get("action", ""), form.get("disk", "").strip(), form.get("partition", "").strip()
+    if disk and not DISK_RE.match(disk):
+        return {"ok": False, "error": "invalid disk name"}
+    if part and not PART_RE.match(part):
+        return {"ok": False, "error": "invalid partition name"}
+    if disk and is_system_disk(disk) and action in ("wipe", "partition-create", "partition-delete", "format"):
+        return {"ok": False, "error": f"/dev/{disk} is the system disk — refusing."}
+    if action == "partition-create":
+        try:
+            size_gb = float(form.get("size_gb") or 0)
+        except ValueError:
+            return {"ok": False, "error": "size must be a number of GB"}
+        end = f"+{size_gb}G" if size_gb > 0 else "0"
+        return run_steps([["sgdisk", "-n", f"0:0:{end}", "/dev/" + disk]], "disk.partition.create", disk)
+    if action == "partition-delete":
+        m = re.search(r"(\d+)$", part)
+        if not m or form.get("confirm", "").strip() != part:
+            return {"ok": False, "error": f"Type {part} to confirm deleting the partition"}
+        return run_steps([["sgdisk", "-d", m.group(1), "/dev/" + disk]], "disk.partition.delete", part)
+    if action == "format":
+        target, fs, label = part or disk, form.get("fs", "ext4").strip().lower(), form.get("label", "").strip()
+        if form.get("confirm", "").strip() != target:
+            return {"ok": False, "error": f"Type {target} to confirm formatting (all data lost)"}
+        if label and not NAME_RE.match(label):
+            return {"ok": False, "error": "label: letter first, then letters/digits/-/_"}
+        cmds = {"ext4": ["mkfs.ext4", "-F"] + (["-L", label] if label else []),
+                "btrfs": ["mkfs.btrfs", "-f"] + (["-L", label] if label else []),
+                "xfs": ["mkfs.xfs", "-f"] + (["-L", label] if label else []),
+                "ntfs": ["mkfs.ntfs", "-f"] + (["-L", label] if label else []),
+                "vfat": ["mkfs.vfat"] + (["-n", label.upper()[:11]] if label else [])}
+        if fs not in cmds:
+            return {"ok": False, "error": "filesystem must be ext4, btrfs, xfs, ntfs or vfat"}
+        return run_steps([cmds[fs] + ["/dev/" + target]], "disk.format", f"{target} {fs}")
+    if action == "wipe":
+        if form.get("confirm", "").strip() != disk:
+            return {"ok": False, "error": f"Type {disk} to confirm wiping the whole disk"}
+        return run_steps([["wipefs", "-a", "/dev/" + disk],
+                          ["sgdisk", "--zap-all", "/dev/" + disk]], "disk.wipe", disk)
+    if action in ("mount", "unmount"):
+        target = part or disk
+        mount = form.get("mountpoint", "").strip() or ("/mnt/" + target)
+        if action == "mount" and not PATH_RE.match(mount):
+            return {"ok": False, "error": "mountpoint must be under /srv, /mnt, /home or /media"}
+        steps = ([["mkdir", "-p", mount], ["mount", "/dev/" + target, mount]]
+                 if action == "mount" else [["umount", "/dev/" + target]])
+        return run_steps(steps, f"disk.{action}", target)
+    if action == "check":
+        return run_steps([["fsck", "-n", "/dev/" + (part or disk)]], "disk.check", part or disk)
+    if action == "smart-test":
+        kind = form.get("kind", "short")
+        if kind not in ("short", "long"):
+            return {"ok": False, "error": "kind must be short or long"}
+        return run_steps([["smartctl", "-t", kind, "/dev/" + disk]], "disk.smart-test", disk)
+    return {"ok": False, "error": "unknown disk action"}
+
+# ---------------------------------------------------------------- pool wizard
+def pool_plan(form):
+    """Validate pool wizard input; return (plan, error). Pure — unit tested."""
+    name = form.get("name", "").strip()
+    fs = form.get("fs", "btrfs").strip().lower()
+    layout = form.get("layout", "single").strip().lower()
+    disks = [d.strip() for d in form.get("disks", "").replace(",", " ").split() if d.strip()]
+    if not NAME_RE.match(name):
+        return None, "pool name: letter first, then letters/digits/-/_"
+    if fs not in ("btrfs", "zfs", "ext4"):
+        return None, "filesystem must be btrfs, zfs or ext4"
+    if layout not in ("single", "mirror", "raidz1", "raid5", "raid10"):
+        return None, "layout must be single, mirror, raidz1/raid5 or raid10"
+    if not disks or any(not DISK_RE.match(d) for d in disks):
+        return None, "select valid disks"
+    need = {"single": 1, "mirror": 2, "raidz1": 3, "raid5": 3, "raid10": 4}[layout]
+    if len(disks) < need:
+        return None, f"{layout} needs at least {need} disks"
+    if fs == "ext4" and (len(disks) != 1 or layout != "single"):
+        return None, "ext4 pool = single disk"
+    if fs == "zfs" and layout == "raid5":
+        layout = "raidz1"
+    if fs == "btrfs" and layout == "raidz1":
+        layout = "raid5"
+    return {"name": name, "fs": fs, "layout": layout, "disks": disks,
+            "mountpoint": f"/srv/{name}", "encrypt": form.get("encrypt") == "1"}, None
+
+def pool_commands(plan):
+    devs = ["/dev/" + d for d in plan["disks"]]
+    if plan["fs"] == "zfs":
+        layout = {"single": [], "mirror": ["mirror"], "raidz1": ["raidz1"],
+                  "raid10": ["mirror"]}[plan["layout"]]
+        if plan["layout"] == "raid10":
+            layout = []
+            for i in range(0, len(devs) - 1, 2):
+                layout += ["mirror", devs[i], devs[i + 1]]
+            devs = []
+        cmd = ["zpool", "create", "-f", "-o", "ashift=12",
+               "-O", "compression=lz4", "-O", "atime=off",
+               "-m", plan["mountpoint"]]
+        if plan["encrypt"]:
+            cmd += ["-O", "encryption=aes-256-gcm", "-O", "keyformat=passphrase",
+                    "-O", "keylocation=prompt"]
+        return [cmd + [plan["name"]] + layout + devs]
+    if plan["fs"] == "btrfs":
+        profile = {"single": "single", "mirror": "raid1", "raid5": "raid5",
+                   "raid10": "raid10"}[plan["layout"]]
+        return [["mkfs.btrfs", "-f", "-L", plan["name"], "-d", profile, "-m", profile] + devs,
+                ["mkdir", "-p", plan["mountpoint"]],
+                ["mount", "-o", "compress=zstd:3,noatime", devs[0], plan["mountpoint"]]]
+    return [["mkfs.ext4", "-F", "-L", plan["name"], devs[0]],
+            ["mkdir", "-p", plan["mountpoint"]],
+            ["mount", devs[0], plan["mountpoint"]]]
+
+def create_pool(form):
+    plan, err = pool_plan(form)
+    if err:
+        return {"ok": False, "error": err}
+    if form.get("confirm", "").strip() != plan["name"]:
+        return {"ok": False, "error": f"Type pool name '{plan['name']}' to confirm — selected disks will be formatted"}
+    for d in plan["disks"]:
+        if is_system_disk(d):
+            return {"ok": False, "error": f"/dev/{d} is the system disk — refusing."}
+    result = run_steps(pool_commands(plan), "pool.create", plan["name"])
+    if result.get("ok"):
+        result["message"] = f"Pool {plan['name']} created at {plan['mountpoint']}. " + result.get("message", "")
+    return result
+
+def pool_action(form):
+    action, name = form.get("action", ""), form.get("pool", "").strip()
+    if not NAME_RE.match(name):
+        return {"ok": False, "error": "invalid pool name"}
+    pool = next((p for p in list_pools() if p["name"] == name), None)
+    if action == "destroy":
+        if form.get("confirm", "").strip() != name:
+            return {"ok": False, "error": f"Type pool name '{name}' to confirm destroying it"}
+        steps = []
+        if pool and pool.get("mounted") and pool["fs"] != "zfs":
+            steps.append(["umount", pool["mountpoint"]])
+        if pool and pool["fs"] == "zfs":
+            steps.append(["zpool", "destroy", "-f", name])
+        for d in (pool or {}).get("disks") or []:
+            if DISK_RE.match(d):
+                steps.append(["wipefs", "-a", "/dev/" + d])
+        return run_steps(steps or [["true"]], "pool.destroy", name)
+    if action in ("mount", "unmount"):
+        if pool and pool["fs"] == "zfs":
+            cmd = ["zfs", "mount", name] if action == "mount" else ["zfs", "unmount", name]
+        else:
+            mp = (pool or {}).get("mountpoint", f"/srv/{name}")
+            cmd = ["mount", mp] if action == "mount" else ["umount", mp]
+        return run_steps([cmd], f"pool.{action}", name)
+    if action == "scrub":
+        if pool and pool["fs"] == "zfs":
+            return run_steps([["zpool", "scrub", name]], "pool.scrub", name)
+        mp = (pool or {}).get("mountpoint", f"/srv/{name}")
+        return run_steps([["btrfs", "scrub", "start", mp]], "pool.scrub", name)
+    return {"ok": False, "error": "unknown pool action"}
+
+def schedule_cron(tag, schedule, command):
+    """Install/remove a tagged root crontab line. schedule: off|hourly|daily|weekly|monthly."""
+    times = {"hourly": "7 * * * *", "daily": "17 3 * * *",
+             "weekly": "23 3 * * 0", "monthly": "29 3 1 * *"}
+    if schedule not in list(times) + ["off"]:
+        return {"ok": False, "error": "schedule must be off, hourly, daily, weekly or monthly"}
+    if DEMO:
+        return {"ok": True, "message": f"DEMO simulated crontab {tag}: {schedule} {command}"}
+    if os.geteuid() != 0:
+        return {"ok": False, "error": "KirraDisk service is not running as root."}
+    _rc, current, _ = run(["crontab", "-l"], timeout=20)
+    lines = [l for l in current.splitlines() if f"# kirradisk:{tag}" not in l]
+    if schedule != "off":
+        lines.append(f"{times[schedule]} {command} # kirradisk:{tag}")
+    rc, _so, se = run(["crontab", "-"], timeout=20, inp="\n".join(lines) + "\n")
+    audit("schedule", f"{tag} {schedule}")
+    return {"ok": rc == 0, "message": f"{tag} schedule: {schedule}" if rc == 0 else se}
+
+# ---------------------------------------------------------------- ZFS manager
+def zfs_overview():
+    if DEMO:
+        return {"pools": [{"name": "tank", "health": "ONLINE", "capacity": "18%",
+                           "fragmentation": "3%", "errors": "No known data errors",
+                           "last_scrub": "scrub repaired 0B in 00:42:10"}],
+                "datasets": [{"name": "tank", "used": "720G", "avail": "3.2T", "compression": "lz4"},
+                             {"name": "tank/photos", "used": "410G", "avail": "3.2T", "compression": "zstd"}],
+                "snapshots": [{"name": "tank/photos@daily-2026-12-24", "used": "1.2G"}]}
+    pools, datasets, snapshots = [], [], []
+    if shutil.which("zpool"):
+        _rc, so, _ = run(["zpool", "list", "-H", "-o", "name,health,capacity,fragmentation"], timeout=20)
+        for line in so.splitlines():
+            f = line.split()
+            if len(f) >= 4:
+                _r, status, _e = run(["zpool", "status", f[0]], timeout=20)
+                scrub = next((l.strip() for l in status.splitlines() if "scan:" in l), "")
+                errors = next((l.strip() for l in status.splitlines() if l.strip().startswith("errors:")), "")
+                pools.append({"name": f[0], "health": f[1], "capacity": f[2],
+                              "fragmentation": f[3], "last_scrub": scrub, "errors": errors})
+    if shutil.which("zfs"):
+        _rc, so, _ = run(["zfs", "list", "-H", "-o", "name,used,avail,compression"], timeout=20)
+        for line in so.splitlines():
+            f = line.split()
+            if len(f) >= 4:
+                datasets.append({"name": f[0], "used": f[1], "avail": f[2], "compression": f[3]})
+        _rc, so, _ = run(["zfs", "list", "-H", "-t", "snapshot", "-o", "name,used"], timeout=20)
+        for line in so.splitlines():
+            f = line.split()
+            if len(f) >= 2:
+                snapshots.append({"name": f[0], "used": f[1]})
+    return {"pools": pools, "datasets": datasets, "snapshots": snapshots}
+
+def zfs_action(form):
+    action = form.get("action", "")
+    dataset, snap = form.get("dataset", "").strip(), form.get("snapshot", "").strip()
+    if action == "dataset-create":
+        if not ZFS_RE.match(dataset) or "/" not in dataset:
+            return {"ok": False, "error": "dataset must look like pool/name"}
+        return run_steps([["zfs", "create", dataset]], "zfs.dataset.create", dataset)
+    if action == "dataset-props":
+        if not ZFS_RE.match(dataset):
+            return {"ok": False, "error": "invalid dataset"}
+        steps = []
+        for prop, allowed in (("compression", ("off", "lz4", "zstd", "gzip")),
+                              ("atime", ("on", "off")),
+                              ("recordsize", ("4K", "16K", "64K", "128K", "1M"))):
+            val = form.get(prop, "").strip()
+            if val:
+                if val not in allowed:
+                    return {"ok": False, "error": f"{prop} must be one of {', '.join(allowed)}"}
+                steps.append(["zfs", "set", f"{prop}={val}", dataset])
+        quota = form.get("quota", "").strip()
+        if quota:
+            if not SIZE_RE.match(quota) and quota != "none":
+                return {"ok": False, "error": "quota like 500G, 2T or none"}
+            steps.append(["zfs", "set", f"quota={quota}", dataset])
+        return run_steps(steps or [["true"]], "zfs.dataset.props", dataset)
+    if action == "snapshot-create":
+        label = form.get("label", "").strip() or time.strftime("manual-%Y-%m-%d-%H%M")
+        if not ZFS_RE.match(dataset) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", label):
+            return {"ok": False, "error": "invalid dataset or snapshot label"}
+        return run_steps([["zfs", "snapshot", f"{dataset}@{label}"]], "zfs.snapshot.create", dataset)
+    if action == "snapshot-clone":
+        target = form.get("target", "").strip()
+        if not ZFS_SNAP_RE.match(snap) or not ZFS_RE.match(target):
+            return {"ok": False, "error": "invalid snapshot or clone target"}
+        return run_steps([["zfs", "clone", snap, target]], "zfs.snapshot.clone", snap)
+    if action in ("snapshot-rollback", "snapshot-destroy"):
+        if not ZFS_SNAP_RE.match(snap):
+            return {"ok": False, "error": "invalid snapshot"}
+        if form.get("confirm", "").strip() != snap:
+            return {"ok": False, "error": f"Type {snap} to confirm"}
+        cmd = ["zfs", "rollback", "-r", snap] if action.endswith("rollback") else ["zfs", "destroy", snap]
+        return run_steps([cmd], f"zfs.{action}", snap)
+    if action == "scrub-schedule":
+        pool = form.get("pool", "").strip()
+        if not NAME_RE.match(pool):
+            return {"ok": False, "error": "invalid pool"}
+        return schedule_cron(f"zfs-scrub-{pool}", form.get("schedule", "off"), f"zpool scrub {pool}")
+    if action == "snapshot-schedule":
+        if not ZFS_RE.match(dataset):
+            return {"ok": False, "error": "invalid dataset"}
+        keep = form.get("keep", "7").strip()
+        if not keep.isdigit() or not (1 <= int(keep) <= 365):
+            return {"ok": False, "error": "keep must be 1-365"}
+        sched = form.get("schedule", "off")
+        cmd = (f"zfs snapshot {dataset}@auto-$(date +%Y%m%d-%H%M); "
+               f"zfs list -H -t snapshot -o name -s creation {dataset} | grep '@auto-' | "
+               f"head -n -{keep} | xargs -r -n1 zfs destroy")
+        return schedule_cron("zfs-snap-" + dataset.replace("/", "-"), sched, cmd)
+    return {"ok": False, "error": "unknown ZFS action"}
+
+# ---------------------------------------------------------------- Btrfs manager
+def _btrfs_mounts():
+    if DEMO:
+        return [{"name": "photos", "mountpoint": "/srv/photos", "device": "/dev/sdd"}]
+    return [{"name": Path(mp).name, "mountpoint": mp, "device": "/dev/" + dev}
+            for dev, (mp, fs) in _mounts().items() if fs == "btrfs"]
+
+def btrfs_overview():
+    if DEMO:
+        return {"pools": [{"name": "photos", "mountpoint": "/srv/photos", "usage": "840G / 2.0T (42%)",
+                           "compression": "zstd:3", "scrub": "finished, 0 errors", "balance": "none"}],
+                "subvolumes": [{"path": "family", "pool": "photos"}, {"path": "documents", "pool": "photos"}],
+                "snapshots": [{"path": ".kirra-snapshots/family-daily-2026-12-24", "pool": "photos"}]}
+    pools, subvolumes, snapshots = [], [], []
+    for m in _btrfs_mounts():
+        mp = m["mountpoint"]
+        _rc, usage, _ = run(["btrfs", "filesystem", "usage", "-h", mp], timeout=30)
+        _rc, scrub, _ = run(["btrfs", "scrub", "status", mp], timeout=30)
+        _rc, balance, _ = run(["btrfs", "balance", "status", mp], timeout=30)
+        pools.append({**m, "usage": usage.strip()[:500], "scrub": scrub.strip()[:300],
+                      "balance": balance.strip()[:300], "compression": ""})
+        _rc, so, _ = run(["btrfs", "subvolume", "list", mp], timeout=30)
+        for line in so.splitlines():
+            path = line.split("path ", 1)[-1].strip() if "path " in line else ""
+            if not path or path == "<FS_TREE>":
+                continue
+            entry = {"path": path, "pool": m["name"]}
+            (snapshots if ".kirra-snapshots" in path else subvolumes).append(entry)
+    return {"pools": pools, "subvolumes": subvolumes, "snapshots": snapshots}
+
+def _btrfs_pool_path(form):
+    pool = form.get("pool", "").strip()
+    match = next((m for m in _btrfs_mounts() if m["name"] == pool), None)
+    if match:
+        return match["mountpoint"]
+    return f"/srv/{pool}" if NAME_RE.match(pool) else ""
+
+def _safe_rel(path):
+    return bool(path) and not path.startswith("/") and ".." not in path.split("/") \
+        and re.match(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$", path)
+
+def btrfs_action(form):
+    action = form.get("action", "")
+    base, rel = _btrfs_pool_path(form), form.get("path", "").strip()
+    if not base:
+        return {"ok": False, "error": "invalid btrfs pool"}
+    if action == "subvolume-create":
+        if not _safe_rel(rel):
+            return {"ok": False, "error": "invalid subvolume path"}
+        return run_steps([["btrfs", "subvolume", "create", f"{base}/{rel}"]],
+                         "btrfs.subvolume.create", rel)
+    if action == "subvolume-delete":
+        if not _safe_rel(rel) or form.get("confirm", "").strip() != rel:
+            return {"ok": False, "error": f"Type {rel} to confirm deleting the subvolume"}
+        return run_steps([["btrfs", "subvolume", "delete", f"{base}/{rel}"]],
+                         "btrfs.subvolume.delete", rel)
+    if action == "snapshot-create":
+        if not _safe_rel(rel):
+            return {"ok": False, "error": "invalid subvolume path"}
+        label = form.get("label", "").strip() or time.strftime("manual-%Y-%m-%d-%H%M")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", label):
+            return {"ok": False, "error": "invalid snapshot label"}
+        dest = f"{base}/.kirra-snapshots/{Path(rel).name}-{label}"
+        return run_steps([["mkdir", "-p", f"{base}/.kirra-snapshots"],
+                          ["btrfs", "subvolume", "snapshot", "-r", f"{base}/{rel}", dest]],
+                         "btrfs.snapshot.create", dest)
+    if action == "snapshot-rollback":
+        target = form.get("target", "").strip()
+        if not _safe_rel(rel) or not _safe_rel(target) or form.get("confirm", "").strip() != target:
+            return {"ok": False, "error": f"Type {target} to confirm rollback"}
+        stamp = time.strftime("%Y%m%d-%H%M")
+        return run_steps([["mv", f"{base}/{target}", f"{base}/{target}.pre-rollback-{stamp}"],
+                          ["btrfs", "subvolume", "snapshot", f"{base}/{rel}", f"{base}/{target}"]],
+                         "btrfs.snapshot.rollback", target)
+    if action == "snapshot-delete":
+        if not _safe_rel(rel) or form.get("confirm", "").strip() != rel:
+            return {"ok": False, "error": f"Type {rel} to confirm deleting the snapshot"}
+        return run_steps([["btrfs", "subvolume", "delete", f"{base}/{rel}"]],
+                         "btrfs.snapshot.delete", rel)
+    if action == "props":
+        if not _safe_rel(rel):
+            return {"ok": False, "error": "invalid subvolume path"}
+        steps, comp = [], form.get("compression", "").strip()
+        if comp:
+            if comp not in ("none", "lzo", "zlib") and not re.match(r"^zstd:(?:[1-9]|1[0-5])$", comp):
+                return {"ok": False, "error": "compression: none, lzo, zlib or zstd:1-15"}
+            steps.append(["btrfs", "property", "set", f"{base}/{rel}", "compression", comp])
+            steps.append(["btrfs", "filesystem", "defragment", "-r", "-c" + comp.split(":")[0],
+                          f"{base}/{rel}"])
+        quota = form.get("quota", "").strip()
+        if quota:
+            if not SIZE_RE.match(quota):
+                return {"ok": False, "error": "quota like 500G or 2T"}
+            steps += [["btrfs", "quota", "enable", base],
+                      ["btrfs", "qgroup", "limit", quota, f"{base}/{rel}"]]
+        return run_steps(steps or [["true"]], "btrfs.props", rel)
+    if action in ("scrub-schedule", "balance-schedule"):
+        kind = action.split("-")[0]
+        cmd = f"btrfs {kind} start {base}" if kind == "scrub" else f"btrfs balance start {base}"
+        return schedule_cron(f"btrfs-{kind}-{Path(base).name}", form.get("schedule", "off"), cmd)
+    if action == "replicate":
+        dest = form.get("dest", "").strip()
+        if not _safe_rel(rel) or not PATH_RE.match(dest):
+            return {"ok": False, "error": "snapshot path and destination under /srv, /mnt, /home or /media required"}
+        if DEMO:
+            return {"ok": True, "message": f"DEMO simulated: btrfs send {base}/{rel} | btrfs receive {dest}"}
+        if os.geteuid() != 0:
+            return {"ok": False, "error": "KirraDisk service is not running as root."}
+        audit("btrfs.replicate", f"{rel} -> {dest}")
+        send = subprocess.Popen(["btrfs", "send", f"{base}/{rel}"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        recv = subprocess.run(["btrfs", "receive", dest], stdin=send.stdout,
+                              capture_output=True, text=True, timeout=3600)
+        send.wait(timeout=60)
+        ok = recv.returncode == 0 and send.returncode == 0
+        return {"ok": ok, "message": (recv.stdout + recv.stderr).strip()[:2000] or "Replication done"}
+    if action in ("device-add", "device-remove", "device-replace"):
+        disk, old = form.get("disk", "").strip(), form.get("old_disk", "").strip()
+        if not DISK_RE.match(disk) or is_system_disk(disk):
+            return {"ok": False, "error": "valid non-system disk required"}
+        if form.get("confirm", "").strip() != disk:
+            return {"ok": False, "error": f"Type {disk} to confirm (disk will be formatted/changed)"}
+        if action == "device-add":
+            steps = [["btrfs", "device", "add", "-f", "/dev/" + disk, base],
+                     ["btrfs", "balance", "start", base]]
+        elif action == "device-remove":
+            steps = [["btrfs", "device", "remove", "/dev/" + disk, base]]
+        else:
+            if not DISK_RE.match(old):
+                return {"ok": False, "error": "old disk required for replace"}
+            steps = [["btrfs", "replace", "start", "-f", "/dev/" + old, "/dev/" + disk, base]]
+        return run_steps(steps, f"btrfs.{action}", disk)
+    return {"ok": False, "error": "unknown Btrfs action"}
+
+HELP_TOPICS = [
+    ("getting-started", "Getting started", "Open https://<server>:8769 and sign in with your Linux username/password (root/sudo/wheel = admin). Test with spare disks first — pool creation and formatting erase selected disks, always with typed confirmation. KirraDisk never formats anything by itself."),
+    ("disks", "Disk Manager & SMART", "Pick a disk to see model, serial, partitions and SMART health/temperature/power-on hours. Create/delete partitions, format ext4/btrfs/xfs/ntfs/vfat, mount/unmount, fsck check, run SMART short/long tests, or wipe a whole disk (type its name). The system disk is protected."),
+    ("pools", "Pool wizard", "Select free disks, filesystem (btrfs/ZFS/ext4) and protection: Single, Mirror (2+), RAIDZ1/RAID5 (3+), RAID10 (4+). Btrfs pools mount with zstd:3 compression; ZFS with lz4, atime off, optional AES-256-GCM encryption. Type the pool name to confirm — disks are formatted."),
+    ("zfs", "ZFS Manager", "Pool health/errors/fragmentation/last scrub, scrub scheduling, datasets with compression/quota/recordsize/atime, snapshots with schedule + keep-count retention, clone, rollback/destroy with typed confirmation. Snapshots live on the same pool — keep an off-site backup too."),
+    ("btrfs", "Btrfs Manager", "Subvolumes, readonly snapshots in .kirra-snapshots with schedule/retention/rollback (previous kept as .pre-rollback), per-subvolume compression + defrag, quotas, scrub/balance scheduling, device add/remove/replace, send/receive replication to another pool or NAS mount."),
+    ("troubleshooting", "Troubleshooting", "Disk missing: check cables/power, refresh, read journal logs. SMART warning: back up now and replace. Tool missing: install the named package for your distro (see README). Login fails: PAM account must exist; 5 failures = 5-minute lockout. Certificate warning is expected with the self-signed LAN certificate."),
+]
+
+# ---------------------------------------------------------------- web UI
+CSS = """*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;
+background:#14102b;color:#f2efff}header{display:flex;gap:14px;align-items:center;padding:14px 20px;
+background:linear-gradient(90deg,#1d1545,#5b3df0)}header h1{font-size:22px;margin:0}
+header .sub{opacity:.85;font-size:13px}nav{display:flex;gap:8px;padding:12px 20px;flex-wrap:wrap}
+nav button,.btn{background:#2a2160;color:#fff;border:1px solid #5546b8;border-radius:10px;
+padding:9px 14px;cursor:pointer;font-size:14px}nav button.active,.btn.primary{background:#f5c542;
+color:#241a00;border-color:#f5c542;font-weight:700}main{padding:0 20px 40px;max-width:1180px;margin:auto}
+.card{background:#1e1847;border:1px solid #3a2f7d;border-radius:14px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid #342a6e}
+input,select{background:#120d2e;color:#fff;border:1px solid #5546b8;border-radius:8px;padding:9px;margin:4px}
+label{font-size:13px;opacity:.9}.ok{color:#7dff9a}.bad{color:#ff8a8a}.muted{opacity:.75}
+pre{white-space:pre-wrap;background:#0d0920;padding:12px;border-radius:10px;overflow:auto}
+.login{max-width:400px;margin:8vh auto}.login input{width:100%}.eye{float:right;margin-top:-42px;
+position:relative;background:none;border:none;color:#fff;cursor:pointer}"""
+
+LOGIN_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
+content="width=device-width,initial-scale=1"><title>KirraDisk sign in</title><style>%s</style></head>
+<body><div class="card login"><h1>💽 KirraDisk</h1>
+<p class=muted>Disk, ZFS &amp; Btrfs manager for Linux.<br>
+Open source · No limitations · No subscription.</p>
+<form method=post action=/login>
+<label>Linux username</label><input name=username autocomplete=username required>
+<label>Password</label><input id=pw type=password name=password autocomplete=current-password required>
+<button class=eye type=button onclick="pw.type=pw.type=='password'?'text':'password'">👁</button>
+<p><button class="btn primary" style="width:100%%">Sign in</button></p></form>
+<p class=muted>%s</p></div></body></html>"""
+
+APP_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
+content="width=device-width,initial-scale=1"><title>KirraDisk</title><style>%s</style></head><body>
+<header><div style="font-size:34px">💽</div><div><h1>KirraDisk</h1>
+<div class=sub>One place for disks, pools, ZFS &amp; Btrfs — Essential Eight aligned</div></div>
+<div style="margin-left:auto" id=who></div><form method=post action=/logout>
+<button class=btn>Sign out</button></form></header>
+<nav id=tabs></nav><main><div id=msg></div><section id=view>Loading…</section></main>
+<script>
+const TABS=[['dashboard','🏠 Dashboard'],['disks','💽 Disk Manager'],['wizard','🧙 Pool Wizard'],
+['zfs','🗄️ ZFS Manager'],['btrfs','🌿 Btrfs Manager'],['help','❓ Help']];
+let tab='dashboard', DATA=null;
+const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function msg(t,ok){$('#msg').innerHTML=t?`<div class="card ${ok?'ok':'bad'}"><pre>${esc(t)}</pre></div>`:''}
+async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(body)}:{});
+ const d=await r.json(); if(body) msg(d.message||d.error||'',d.ok); return d}
+async function load(){DATA=await api('/api/overview');$('#who').textContent=DATA.user+' ('+DATA.role+') · '+DATA.hostname;
+ $('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${tab==id?'active':''}" onclick="tab='${id}';render()">${label}</button>`).join('');render()}
+function diskCards(){return DATA.disks.map(d=>`<div class=card><h3>/dev/${esc(d.name)} ${d.in_use?'🔒':'🟢'}</h3>
+<p>${esc(d.model)}<br>${esc(d.size)} · ${esc(d.fstype||'unformatted')}<br>
+<span class=muted>${esc(d.serial)} ${esc(d.in_use)}</span></p>
+<button class=btn onclick="detail('${d.name}')">Partitions &amp; SMART</button></div>`).join('')}
+async function detail(name){const d=await api('/api/disk/'+name);
+ $('#view').innerHTML=`<div class=card><h2>/dev/${esc(name)} — ${esc(d.size||'')}</h2>
+<p>SMART: <b>${esc(d.smart?.health||'unknown')}</b> · ${esc(d.smart?.temp_c??'—')}°C ·
+${esc(d.smart?.power_on_hours??'—')} power-on hours</p>
+<table><tr><th>Partition</th><th>Size</th><th>Filesystem</th><th>Label</th><th>Mount</th></tr>
+${(d.partitions||[]).map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.size)}</td><td>${esc(p.fstype)}</td>
+<td>${esc(p.label)}</td><td>${esc(p.mountpoint)}</td></tr>`).join('')}</table></div>
+<div class=card><h3>Actions (admin)</h3>
+<form onsubmit="return act(this,'disk')"><input type=hidden name=disk value="${name}">
+<select name=action><option>partition-create</option><option>partition-delete</option><option>format</option>
+<option>mount</option><option>unmount</option><option>check</option><option>smart-test</option><option>wipe</option></select>
+<input name=partition placeholder="partition e.g. ${name}2"><input name=size_gb placeholder="size GB (0=all)">
+<select name=fs><option>ext4</option><option>btrfs</option><option>xfs</option><option>ntfs</option><option>vfat</option></select>
+<input name=label placeholder=label><input name=mountpoint placeholder="/mnt/data">
+<input name=confirm placeholder="type disk/partition to confirm">
+<button class="btn primary">Run</button></form>
+<p class=muted>Format/wipe/delete need typed confirmation. System disk is protected.</p></div>`}
+async function act(form,kind){await api('/api/'+kind,Object.fromEntries(new FormData(form)));await load();return false}
+function render(){$('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${tab==id?'active':''}" onclick="tab='${id}';render()">${label}</button>`).join('');
+ if(tab=='dashboard'){$('#view').innerHTML=`<div class=grid>
+ <div class=card><h3>System</h3><p>${esc(DATA.distro)}<br>${esc(DATA.arch)} · KirraDisk ${esc(DATA.version)}
+ ${DATA.demo?'<br><b>DEMO mode — nothing is changed</b>':''}<br>Root service: ${DATA.root?'✅':'❌'}</p></div>
+ <div class=card><h3>Tools</h3>${Object.entries(DATA.tools).map(([k,v])=>`${v?'✅':'❌'} ${k}<br>`).join('')}</div>
+ <div class=card><h3>Pools</h3>${DATA.pools.map(p=>`${esc(p.name)} (${esc(p.fs)}) ${esc(p.health)} ${esc(p.capacity)}<br>`).join('')||'No pools yet — use Pool Wizard'}</div></div>
+ <h2>Disks</h2><div class=grid>${diskCards()}</div>`}
+ if(tab=='disks'){$('#view').innerHTML=`<h2>💽 Disk Manager</h2><div class=grid>${diskCards()}</div>`}
+ if(tab=='wizard'){$('#view').innerHTML=`<div class=card><h2>🧙 Create storage pool</h2>
+ <form onsubmit="return act(this,'pool-create')">
+ <label>Pool name</label><input name=name placeholder=tank required>
+ <label>Filesystem</label><select name=fs><option>btrfs</option><option>zfs</option><option>ext4</option></select>
+ <label>Protection</label><select name=layout><option>single</option><option>mirror</option>
+ <option>raidz1</option><option>raid5</option><option>raid10</option></select>
+ <p>${DATA.disks.map(d=>`<label><input type=checkbox name=diskbox value="${d.name}" ${d.in_use?'disabled':''}>
+ /dev/${d.name} ${esc(d.size)} ${esc(d.in_use)}</label><br>`).join('')}</p>
+ <label><input type=checkbox name=encrypt value=1> ZFS encryption (passphrase prompt)</label>
+ <p><input name=disks id=disks placeholder="selected disks" readonly>
+ <input name=confirm placeholder="type pool name to confirm formatting">
+ <button class="btn primary" onclick="disks.value=[...document.querySelectorAll('[name=diskbox]:checked')].map(x=>x.value).join(' ')">Create pool</button></p>
+ </form><p class=muted>Mirror 2+ disks · RAIDZ1/RAID5 3+ · RAID10 4+. Selected disks are formatted.</p></div>
+ <div class=card><h3>Existing pools</h3>${DATA.pools.map(p=>`<p><b>${esc(p.name)}</b> ${esc(p.fs)} ${esc(p.mountpoint)}
+ <form style="display:inline" onsubmit="return act(this,'pool')"><input type=hidden name=pool value="${esc(p.name)}">
+ <select name=action><option>scrub</option><option>mount</option><option>unmount</option><option>destroy</option></select>
+ <input name=confirm placeholder="type name for destroy"><button class=btn>Run</button></form></p>`).join('')}</div>`}
+ if(tab=='zfs'){api('/api/zfs').then(z=>{$('#view').innerHTML=`<h2>🗄️ ZFS Manager</h2>
+ ${z.pools.map(p=>`<div class=card><h3>${esc(p.name)} ${p.health=='ONLINE'?'🟢':'🔴'} ${esc(p.health)}</h3>
+ <p>Capacity ${esc(p.capacity)} · fragmentation ${esc(p.fragmentation)}<br>${esc(p.last_scrub)}<br>${esc(p.errors)}</p>
+ <form onsubmit="return act(this,'zfs')"><input type=hidden name=action value=scrub-schedule>
+ <input type=hidden name=pool value="${esc(p.name)}"><select name=schedule><option>off</option>
+ <option>weekly</option><option>monthly</option></select><button class=btn>Scrub schedule</button></form></div>`).join('')}
+ <div class=card><h3>Datasets</h3><table><tr><th>Name</th><th>Used</th><th>Avail</th><th>Compression</th></tr>
+ ${z.datasets.map(d=>`<tr><td>${esc(d.name)}</td><td>${esc(d.used)}</td><td>${esc(d.avail)}</td><td>${esc(d.compression)}</td></tr>`).join('')}</table>
+ <form onsubmit="return act(this,'zfs')"><select name=action><option>dataset-create</option><option>dataset-props</option>
+ <option>snapshot-create</option><option>snapshot-schedule</option></select>
+ <input name=dataset placeholder="tank/photos"><input name=label placeholder="snapshot label">
+ <select name=compression><option value="">compression…</option><option>lz4</option><option>zstd</option><option>gzip</option><option>off</option></select>
+ <input name=quota placeholder="quota 500G"><select name=recordsize><option value="">recordsize…</option><option>128K</option><option>1M</option></select>
+ <select name=schedule><option>daily</option><option>hourly</option><option>weekly</option><option>off</option></select>
+ <input name=keep placeholder="keep 7" size=6><button class="btn primary">Run</button></form></div>
+ <div class=card><h3>Snapshots</h3>${z.snapshots.map(s=>`<p>${esc(s.name)} (${esc(s.used)})</p>`).join('')||'None'}
+ <form onsubmit="return act(this,'zfs')"><select name=action><option>snapshot-clone</option>
+ <option>snapshot-rollback</option><option>snapshot-destroy</option></select>
+ <input name=snapshot placeholder="tank/photos@label" size=32><input name=target placeholder="clone target">
+ <input name=confirm placeholder="type snapshot to confirm"><button class=btn>Run</button></form></div>`})}
+ if(tab=='btrfs'){api('/api/btrfs').then(b=>{$('#view').innerHTML=`<h2>🌿 Btrfs Manager</h2>
+ ${b.pools.map(p=>`<div class=card><h3>${esc(p.name)} — ${esc(p.mountpoint)}</h3>
+ <pre>${esc(p.usage)}\\nScrub: ${esc(p.scrub)}\\nBalance: ${esc(p.balance)}</pre></div>`).join('')}
+ <div class=card><h3>Subvolumes &amp; snapshots</h3>
+ ${b.subvolumes.map(s=>`<p>📁 ${esc(s.pool)}/${esc(s.path)}</p>`).join('')}
+ ${b.snapshots.map(s=>`<p>📸 ${esc(s.pool)}/${esc(s.path)}</p>`).join('')}
+ <form onsubmit="return act(this,'btrfs')"><select name=action><option>subvolume-create</option>
+ <option>snapshot-create</option><option>props</option><option>subvolume-delete</option>
+ <option>snapshot-delete</option><option>snapshot-rollback</option><option>replicate</option>
+ <option>scrub-schedule</option><option>balance-schedule</option></select>
+ <input name=pool placeholder=pool><input name=path placeholder="subvolume/snapshot path">
+ <input name=target placeholder="rollback target"><input name=dest placeholder="/mnt/backup">
+ <select name=compression><option value="">compression…</option><option>zstd:3</option><option>zstd:9</option>
+ <option>lzo</option><option>none</option></select><input name=quota placeholder="quota 500G">
+ <select name=schedule><option>weekly</option><option>daily</option><option>monthly</option><option>off</option></select>
+ <input name=confirm placeholder="type path to confirm"><button class="btn primary">Run</button></form></div>`})}
+ if(tab=='help'){api('/api/help').then(h=>{$('#view').innerHTML='<h2>❓ Help</h2>'+
+  h.topics.map(t=>`<div class=card><h3>${esc(t.title)}</h3><p>${esc(t.body)}</p></div>`).join('')})}
+}
+load();
+</script></body></html>"""
+
+def ensure_tls():
+    """Self-signed CA+leaf via openssl when available; returns (cert,key) or None."""
+    cert, key = ROOT / "cert.pem", ROOT / "key.pem"
+    if cert.exists() and key.exists():
+        return cert, key
+    if DEMO or not shutil.which("openssl"):
+        return None
+    host = socket.gethostname()
+    rc, _so, _se = run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(key), "-out", str(cert), "-days", "825",
+                        "-subj", f"/CN={host}",
+                        "-addext", f"subjectAltName=DNS:{host},DNS:localhost,IP:127.0.0.1"],
+                       timeout=60)
+    if rc == 0:
+        os.chmod(key, 0o600)
+        return cert, key
+    return None
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KirraDisk/" + VERSION
+    def log_message(self, *args):
+        pass
+    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj), "application/json")
+    def _session(self):
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        token = cookie["kirradisk"].value if "kirradisk" in cookie else ""
+        with LOCK:
+            sess = SESSIONS.get(token)
+            if sess and sess["expires"] < time.time():
+                SESSIONS.pop(token, None); sess = None
+        return token, sess
+    def _form(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode(errors="replace") if length else ""
+        return {k: v[0] for k, v in parse_qs(raw).items()}
+    def do_GET(self):
+        path = urlparse(self.path).path
+        _token, sess = self._session()
+        if path == "/login":
+            note = "Demo login: demo / demo" if DEMO else "Sign in with your Linux account."
+            return self._send(200, LOGIN_HTML % (CSS, html.escape(note)))
+        if not sess:
+            return self._send(302, "", headers={"Location": "/login", "Content-Length": "0"})
+        if path == "/":
+            return self._send(200, APP_HTML % CSS)
+        if path == "/api/overview":
+            data = overview(); data.update(user=sess["user"], role=sess["role"])
+            return self._json(data)
+        if path.startswith("/api/disk/"):
+            return self._json(disk_detail(path.rsplit("/", 1)[-1]))
+        if path == "/api/zfs":
+            return self._json(zfs_overview())
+        if path == "/api/btrfs":
+            return self._json(btrfs_overview())
+        if path == "/api/help":
+            return self._json({"topics": [{"id": i, "title": t, "body": b}
+                                          for i, t, b in HELP_TOPICS]})
+        return self._json({"ok": False, "error": "not found"}, 404)
+    def do_POST(self):
+        path = urlparse(self.path).path
+        form = self._form()
+        if path == "/login":
+            user, pw = form.get("username", "").strip(), form.get("password", "")
+            key = (user, self.client_address[0])
+            with LOCK:
+                fails = [t for t in FAILURES.get(key, []) if t > time.time() - 300]
+                FAILURES[key] = fails
+            if len(fails) >= 5:
+                return self._send(429, LOGIN_HTML % (CSS, "Too many failed logins — wait 5 minutes."))
+            role, _source = authenticate(user, pw)
+            if not role:
+                with LOCK:
+                    FAILURES.setdefault(key, []).append(time.time())
+                audit("login.fail", user)
+                return self._send(401, LOGIN_HTML % (CSS, "Login failed."))
+            token = secrets.token_urlsafe(32)
+            with LOCK:
+                SESSIONS[token] = {"user": user, "role": role, "expires": time.time() + 12 * 3600}
+                FAILURES.pop(key, None)
+            audit("login.ok", user)
+            return self._send(302, "", headers={
+                "Location": "/", "Content-Length": "0",
+                "Set-Cookie": f"kirradisk={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200"})
+        _token, sess = self._session()
+        if path == "/logout":
+            with LOCK:
+                SESSIONS.pop(_token, None)
+            return self._send(302, "", headers={"Location": "/login", "Content-Length": "0",
+                "Set-Cookie": "kirradisk=; Path=/; HttpOnly; Max-Age=0"})
+        if not sess:
+            return self._json({"ok": False, "error": "sign in first"}, 401)
+        if sess["role"] != "admin":
+            return self._json({"ok": False, "error": "admin only — disk changes need root/sudo/wheel account"}, 403)
+        routes = {"/api/disk": disk_action, "/api/pool-create": create_pool,
+                  "/api/pool": pool_action, "/api/zfs": zfs_action, "/api/btrfs": btrfs_action}
+        if path in routes:
+            return self._json(routes[path](form))
+        return self._json({"ok": False, "error": "not found"}, 404)
+
+def main(argv=None):
+    global DEMO
+    parser = argparse.ArgumentParser(description="KirraDisk — disk/ZFS/Btrfs manager for Linux")
+    parser.add_argument("--port", type=int, default=8769)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--demo", action="store_true", help="demo data, login demo/demo, no changes")
+    parser.add_argument("--set-admin", metavar="USER",
+                        help="set portal fallback admin password (prompted via stdin)")
+    args = parser.parse_args(argv)
+    DEMO = args.demo
+    if args.set_admin:
+        import getpass
+        pw = getpass.getpass("Portal admin password: ")
+        cfg = config(); cfg["admin"] = {"username": args.set_admin, **hash_pw(pw)}
+        save_json(CONFIG_PATH, cfg); os.chmod(CONFIG_PATH, 0o600)
+        print(f"Portal admin {args.set_admin} saved to {CONFIG_PATH}")
+        return 0
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    tls = ensure_tls()
+    scheme = "http"
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(tls[0]), str(tls[1]))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    print(f"KirraDisk {VERSION} on {scheme}://{args.host}:{args.port}/"
+          + (" (DEMO demo/demo)" if DEMO else ""))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
