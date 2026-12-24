@@ -78,3 +78,7 @@ by founder Rasel Mahmud — concept, product vision and project management —
 with development executed by Ashi and Arizrah as part of the KirraSyncAU team.
 
 MIT licensed. Upstream tools (OpenZFS, Btrfs, smartmontools) credited, never forked.
+
+## Copyright
+
+Copyright and takedown notices: see [COPYRIGHT.md](COPYRIGHT.md) — contact **KirraSyncAU@gmail.com**.
