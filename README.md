@@ -31,6 +31,18 @@ KirraDisk admin account, or sign in with a Linux account
 - **Btrfs Manager** — subvolumes, readonly snapshots with schedule/retention/
   rollback, per-subvolume compression + defrag, quotas, scrub/balance
   scheduling, device add/remove/replace, send/receive replication.
+- **Disk Health (Phase 1)** — Good/Caution/Bad verdict with plain-English
+  reasons, full SMART attribute table, NVMe life/spare/media errors,
+  temperature, power-on hours, history and change alerts, plus a read-only
+  **surface scan** with visual sector map (slow/unreadable areas). Software
+  cannot repair physical sectors — image first, replace if errors grow.
+- **Imaging & Clone (Phase 1)** — capture disk/partition images (raw,
+  **ddrescue** rescue mode for failing disks, **partclone** used-block),
+  gzip/zstd compression, SHA-256 checksum + metadata, catalogue, verify,
+  partition browse, read-only extract, restore and disk-to-disk clone.
+  Destinations: local pools or mounted SMB/NFS shares. Restore/clone refuse
+  the system disk and pool members; typed `ERASE /dev/<disk>` required.
+  Long jobs run in the background with progress, speed and cancel.
 - **Help built in** — searchable how-to + troubleshooting in the portal.
 - **Security** — PAM host login (your Linux account), only root/sudo/wheel may
   make changes, login lockout, 12-hour sessions, audit log, HTTPS self-signed

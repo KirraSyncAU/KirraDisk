@@ -80,5 +80,48 @@ class SetupWizardTests(unittest.TestCase):
                     "Use my Linux account"):
             self.assertIn(tok,src)
 
+
+class Phase1Tests(unittest.TestCase):
+    def test_smart_verdict_good_caution_bad(self):
+        good=app.smart_parse({"smart_status":{"passed":True},"ata_smart_attributes":{"table":[
+            {"id":5,"name":"Reallocated","value":100,"worst":100,"thresh":5,"raw":{"value":0}}]}})
+        self.assertEqual(good["verdict"],"Good")
+        caution=app.health_report("sdd")
+        self.assertEqual(caution["verdict"],"Caution")
+        self.assertTrue(any("pending" in r.lower() for r in caution["reasons"]))
+        bad=app.smart_parse({"smart_status":{"passed":False}})
+        self.assertEqual(bad["verdict"],"Bad")
+        self.assertEqual(app.smart_parse({})["verdict"],"Unknown")
+    def test_nvme_health(self):
+        r=app.health_report("sda")
+        self.assertEqual(r["verdict"],"Good"); self.assertEqual(r["nvme"]["percentage_used"],12)
+        self.assertTrue(r["history"])
+    def test_image_plan_validation(self):
+        plan,err=app.image_plan({"source":"sdd","dest":"/srv/tank/sdd.img","mode":"rescue","compression":"zstd"})
+        self.assertIsNone(err); self.assertTrue(plan["dest"].endswith(".zst"))
+        for bad in ({"source":"sdd;id","dest":"/srv/x.img"},
+                    {"source":"sdd","dest":"/etc/x.img"},
+                    {"source":"sdd","dest":"/srv/../etc/x.img"},
+                    {"source":"sdd","dest":"/srv/x.txt"}):
+            self.assertIsNotNone(app.image_plan(bad)[1])
+    def test_restore_clone_safety(self):
+        r=app.restore_action({"image":"/srv/tank/x.img","disk":"sda","confirm":"ERASE /dev/sda"})
+        self.assertFalse(r["ok"]); self.assertIn("system disk",r["error"])
+        r=app.clone_action({"source":"sdd","disk":"sdd","confirm":"ERASE /dev/sdd"})
+        self.assertFalse(r["ok"])
+        r=app.restore_action({"image":"/srv/tank/x.img","disk":"sdd","confirm":"yes"})
+        self.assertFalse(r["ok"]); self.assertIn("ERASE",r["error"])
+    def test_demo_jobs_and_catalogue(self):
+        r=app.imaging_action({"action":"scan","disk":"sdd"})
+        self.assertTrue(r["ok"])
+        jobs=app.jobs_list()["jobs"]
+        self.assertTrue(jobs and jobs[0]["buckets"])
+        self.assertTrue(app.image_catalogue()["images"])
+        self.assertTrue(app.image_partitions("/srv/tank/x.img")["partitions"])
+        r=app.capture_action({"source":"sdd","dest":"/srv/tank/sdd.img","mode":"raw","compression":"none"})
+        self.assertTrue(r["ok"])
+    def test_extract_traversal_blocked(self):
+        self.assertFalse(app.extract_action({"image":"/srv/x.img","path":"../etc/passwd","dest":"/mnt/out"})["ok"])
+
 if __name__ == "__main__":
     unittest.main()

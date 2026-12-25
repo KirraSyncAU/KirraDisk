@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("KIRRADISK_CONFIG", ROOT / "config.json"))
 AUDIT_PATH = Path(os.environ.get("KIRRADISK_AUDIT", ROOT / "audit.log"))
@@ -75,7 +75,8 @@ def run(argv, timeout=60, inp=None):
 PKG_HINT = {"zpool": "zfsutils-linux (Debian/Ubuntu) / zfs (Fedora/Arch)",
             "zfs": "zfsutils-linux (Debian/Ubuntu) / zfs (Fedora/Arch)",
             "mkfs.btrfs": "btrfs-progs", "btrfs": "btrfs-progs",
-            "sgdisk": "gdisk", "smartctl": "smartmontools",
+            "sgdisk": "gdisk", "smartctl": "smartmontools", "ddrescue": "gddrescue",
+            "partclone.ext4": "partclone", "zstd": "zstd", "nvme": "nvme-cli",
             "mkfs.ntfs": "ntfs-3g", "mkfs.xfs": "xfsprogs"}
 
 def run_steps(steps, action, detail):
@@ -336,7 +337,8 @@ def overview():
             "distro": distro_name(), "arch": platform.machine(),
             "root": os.geteuid() == 0, "disks": disks, "pools": list_pools(),
             "tools": {t: (True if DEMO else bool(shutil.which(t))) for t in
-                      ("zpool", "zfs", "btrfs", "sgdisk", "smartctl", "lsblk")}}
+                      ("zpool", "zfs", "btrfs", "sgdisk", "smartctl", "lsblk",
+                       "ddrescue", "partclone.ext4", "zstd", "nvme")}}
 
 def distro_name():
     try:
@@ -748,12 +750,535 @@ def btrfs_action(form):
         return run_steps(steps, f"btrfs.{action}", disk)
     return {"ok": False, "error": "unknown Btrfs action"}
 
+# ---------------------------------------------------------------- Phase 1: health + imaging
+# Rasel approved 25 Dec 2026: health dashboard/history/alerts, read-only
+# surface scan sector map, image capture/restore/clone (ddrescue/partclone
+# when present, built-in streaming copy otherwise), verify, browse/extract.
+# Safety: read-only by default; restore/clone refuse system disk and need
+# typed ERASE confirmation; source != destination; jobs show progress.
+import gzip as _gzip
+HISTORY_PATH = Path(os.environ.get("KIRRADISK_HISTORY", ROOT / "health-history.json"))
+JOBS = {}
+IMAGE_RE = re.compile(r"^/(?:srv|mnt|home|media)(?:/[A-Za-z0-9_.-]+)+$")
+IMG_EXTS = (".img", ".raw", ".dd", ".iso", ".partclone", ".img.gz", ".img.zst", ".raw.gz", ".raw.zst")
+SMART_WATCH = {5: "Reallocated sectors", 187: "Reported uncorrectable errors",
+               188: "Command timeouts", 197: "Current pending sectors",
+               198: "Offline uncorrectable sectors", 199: "CRC errors (cable/interface)"}
+
+def smart_parse(sj):
+    """Parse smartctl -j output into verdict + reasons + attribute table. Pure."""
+    sj = sj or {}
+    attrs, reasons, level = [], [], 0  # 0 good 1 caution 2 bad
+    for a in (sj.get("ata_smart_attributes") or {}).get("table", []):
+        raw = (a.get("raw") or {}).get("value", 0)
+        row = {"id": a.get("id"), "name": a.get("name"), "value": a.get("value"),
+               "worst": a.get("worst"), "thresh": a.get("thresh"), "raw": raw,
+               "watch": a.get("id") in SMART_WATCH}
+        attrs.append(row)
+        if a.get("id") in SMART_WATCH and isinstance(raw, int) and raw > 0:
+            reasons.append(f"{SMART_WATCH[a['id']]}: {raw}")
+            level = max(level, 2 if a["id"] in (5, 187, 198) and raw >= 10 else 1)
+        if a.get("thresh") and a.get("value") is not None and a["value"] <= a["thresh"]:
+            reasons.append(f"Attribute {a.get('name')} at/below threshold")
+            level = 2
+    nvme = sj.get("nvme_smart_health_information_log") or {}
+    if nvme:
+        if (nvme.get("critical_warning") or 0) != 0:
+            reasons.append(f"NVMe critical warning: {nvme['critical_warning']}"); level = 2
+        if (nvme.get("percentage_used") or 0) >= 90:
+            reasons.append(f"NVMe life used {nvme['percentage_used']}%"); level = max(level, 1)
+        if (nvme.get("media_errors") or 0) > 0:
+            reasons.append(f"NVMe media errors: {nvme['media_errors']}"); level = max(level, 1)
+        if nvme.get("available_spare") is not None and nvme.get("available_spare_threshold") is not None \
+           and nvme["available_spare"] <= nvme["available_spare_threshold"]:
+            reasons.append("NVMe available spare at/below threshold"); level = 2
+    passed = (sj.get("smart_status") or {}).get("passed")
+    if passed is False:
+        reasons.append("SMART overall health FAILED — back up now and replace"); level = 2
+    temp = (sj.get("temperature") or {}).get("current")
+    if temp and temp >= 60:
+        reasons.append(f"Temperature {temp}°C — check cooling"); level = max(level, 1)
+    verdict = "Bad" if level == 2 else "Caution" if level == 1 else \
+              "Good" if (attrs or nvme or passed) else "Unknown"
+    if verdict == "Good" and not reasons:
+        reasons = ["No SMART problems found"]
+    if verdict == "Unknown":
+        reasons = ["No SMART data — tool missing or disk does not report SMART"]
+    return {"verdict": verdict, "reasons": reasons, "attributes": attrs,
+            "temp_c": temp, "power_on_hours": (sj.get("power_on_time") or {}).get("hours"),
+            "power_cycles": sj.get("power_cycle_count"),
+            "model": sj.get("model_name"), "serial": sj.get("serial_number"),
+            "firmware": sj.get("firmware_version"),
+            "capacity_bytes": (sj.get("user_capacity") or {}).get("bytes"),
+            "interface": (sj.get("interface_speed") or {}).get("current", {}).get("string")
+                         if isinstance(sj.get("interface_speed"), dict) else None,
+            "rotation_rpm": sj.get("rotation_rate"),
+            "nvme": {k: nvme.get(k) for k in
+                     ("percentage_used", "available_spare", "media_errors",
+                      "data_units_read", "data_units_written", "unsafe_shutdowns",
+                      "critical_warning")} if nvme else {}}
+
+DEMO_SMART = {
+    "sda": {"smart_status": {"passed": True}, "temperature": {"current": 36},
+            "power_on_time": {"hours": 5210}, "model_name": "Samsung SSD 980",
+            "serial_number": "S64DEMO1", "firmware_version": "1B4Q",
+            "nvme_smart_health_information_log": {"percentage_used": 12,
+            "available_spare": 100, "available_spare_threshold": 10,
+            "media_errors": 0, "critical_warning": 0, "unsafe_shutdowns": 3}},
+    "sdd": {"smart_status": {"passed": True}, "temperature": {"current": 41},
+            "power_on_time": {"hours": 4100}, "model_name": "Seagate IronWolf",
+            "serial_number": "ZA-DEMO4", "ata_smart_attributes": {"table": [
+            {"id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "worst": 100, "thresh": 36, "raw": {"value": 0}},
+            {"id": 9, "name": "Power_On_Hours", "value": 98, "worst": 98, "thresh": 0, "raw": {"value": 4100}},
+            {"id": 197, "name": "Current_Pending_Sector", "value": 100, "worst": 100, "thresh": 0, "raw": {"value": 8}},
+            {"id": 199, "name": "UDMA_CRC_Error_Count", "value": 200, "worst": 200, "thresh": 0, "raw": {"value": 0}}]}},
+}
+
+def health_report(name, record=True):
+    if not DISK_RE.match(name or ""):
+        return {"ok": False, "error": "invalid disk name"}
+    if DEMO:
+        sj = DEMO_SMART.get(name, {"smart_status": {"passed": True},
+             "temperature": {"current": 34}, "power_on_time": {"hours": 12340},
+             "ata_smart_attributes": {"table": [
+             {"id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "worst": 100, "thresh": 5, "raw": {"value": 0}},
+             {"id": 197, "name": "Current_Pending_Sector", "value": 100, "worst": 100, "thresh": 0, "raw": {"value": 0}}]}})
+    elif shutil.which("smartctl"):
+        _rc, so, _se = run(["smartctl", "-a", "-j", "/dev/" + name], timeout=45)
+        try:
+            sj = json.loads(so)
+        except Exception:
+            sj = {}
+    else:
+        sj = {}
+    rep = smart_parse(sj)
+    rep.update(ok=True, disk=name, ts=int(time.time()))
+    base = next((d for d in detect_disks() if d["name"] == name), {})
+    rep["model"] = rep.get("model") or base.get("model")
+    rep["serial"] = rep.get("serial") or base.get("serial")
+    rep["size"] = base.get("size")
+    rep["history"], rep["alerts"] = [], []
+    if DEMO:
+        rep["history"] = [{"ts": rep["ts"] - 86400 * i, "temp_c": (rep["temp_c"] or 35) - i % 3,
+                           "verdict": rep["verdict"]} for i in range(6, -1, -1)]
+        if rep["verdict"] != "Good":
+            rep["alerts"] = [f"/dev/{name}: " + "; ".join(rep["reasons"])]
+    elif record:
+        hist = load_json(HISTORY_PATH, {})
+        rows = hist.get(name, [])
+        prev = rows[-1] if rows else None
+        rows.append({"ts": rep["ts"], "temp_c": rep["temp_c"], "verdict": rep["verdict"],
+                     "hours": rep["power_on_hours"]})
+        hist[name] = rows[-200:]
+        try:
+            save_json(HISTORY_PATH, hist)
+        except OSError:
+            pass
+        rep["history"] = hist[name]
+        if prev and prev.get("verdict") != rep["verdict"] and rep["verdict"] != "Good":
+            rep["alerts"] = [f"/dev/{name} health changed {prev.get('verdict')} → {rep['verdict']}: "
+                             + "; ".join(rep["reasons"])]
+    return rep
+
+def health_all():
+    return {"ok": True, "disks": [health_report(d["name"]) for d in detect_disks()]}
+
+# ---- background jobs with progress (scan / capture / restore / clone / verify)
+def _job_update(job, **kw):
+    with LOCK:
+        job.update(kw)
+
+def start_job(kind, title, fn):
+    jid = secrets.token_hex(6)
+    job = {"id": jid, "kind": kind, "title": title, "state": "running",
+           "pct": 0, "done_bytes": 0, "total_bytes": 0, "speed": "",
+           "message": "", "started": int(time.time()), "cancel": False,
+           "buckets": [], "result": None}
+    with LOCK:
+        JOBS[jid] = job
+    def _run():
+        try:
+            result = fn(job)
+            _job_update(job, state="cancelled" if job["cancel"] else "done",
+                        pct=100 if not job["cancel"] else job["pct"], result=result,
+                        message=(result or {}).get("message", "Done"))
+        except Exception as e:  # never die silently
+            _job_update(job, state="failed", message=f"{type(e).__name__}: {e}")
+    if DEMO:
+        _run()  # demo jobs simulate instantly
+    else:
+        threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "job": jid,
+            "message": f"{title} started — progress in the Imaging tab."}
+
+def jobs_list():
+    with LOCK:
+        return {"ok": True, "jobs": [{k: v for k, v in j.items() if k != "cancel"}
+                                     for j in sorted(JOBS.values(),
+                                                     key=lambda x: -x["started"])[:20]]}
+
+def _stream_copy(job, src_path, dst_path, total, compress="none", decompress=False):
+    """Stream src->dst with progress + sha256 of the uncompressed stream."""
+    h, done, t0 = hashlib.sha256(), 0, time.time()
+    if DEMO:
+        _job_update(job, pct=100, done_bytes=total, total_bytes=total)
+        return {"sha256": "demo" + "0" * 60, "bytes": total}
+    src = open(src_path, "rb", buffering=0)
+    raw_dst = open(dst_path, "wb", buffering=0) if isinstance(dst_path, (str, Path)) else dst_path
+    dst = raw_dst
+    if compress == "gzip" and not decompress:
+        dst = _gzip.GzipFile(fileobj=raw_dst, mode="wb", compresslevel=6)
+    proc = None
+    if compress == "zstd" and not decompress:
+        proc = subprocess.Popen(["zstd", "-q", "-c"], stdin=subprocess.PIPE, stdout=raw_dst)
+        dst = proc.stdin
+    if decompress and str(src_path).endswith(".gz"):
+        src = _gzip.GzipFile(fileobj=src, mode="rb")
+    if decompress and str(src_path).endswith(".zst"):
+        proc = subprocess.Popen(["zstd", "-q", "-d", "-c", str(src_path)],
+                                stdout=subprocess.PIPE)
+        src = proc.stdout
+    try:
+        while True:
+            if job["cancel"]:
+                break
+            chunk = src.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk); dst.write(chunk); done += len(chunk)
+            elapsed = max(time.time() - t0, 0.1)
+            _job_update(job, done_bytes=done, total_bytes=total or done,
+                        pct=int(done * 100 / total) if total else 0,
+                        speed=fmt_bytes(done / elapsed) + "/s")
+        if hasattr(dst, "flush"):
+            dst.flush()
+    finally:
+        try:
+            if dst is not raw_dst and hasattr(dst, "close"):
+                dst.close()
+        except Exception:
+            pass
+        if proc:
+            proc.wait(timeout=120)
+        try:
+            src.close()
+        except Exception:
+            pass
+        if isinstance(dst_path, (str, Path)):
+            raw_dst.close()
+    return {"sha256": h.hexdigest(), "bytes": done}
+
+def _dev_size(name):
+    base = next((d for d in detect_disks() if d["name"] == name), None)
+    if base and base.get("size_bytes"):
+        return int(base["size_bytes"])
+    try:
+        return os.path.getsize("/dev/" + name)
+    except OSError:
+        return 0
+
+def surface_scan_action(form):
+    disk = form.get("disk", "").strip()
+    if not DISK_RE.match(disk):
+        return {"ok": False, "error": "invalid disk name"}
+    def fn(job):
+        total = _dev_size(disk) or (2 * 1024**3 if DEMO else 0)
+        buckets = [0] * 100  # 0 unread 1 ok 2 slow 3 error
+        errors, slow = [], []
+        if DEMO:
+            buckets = [1] * 100
+            if disk == "sdd":
+                buckets[62] = 2; buckets[63] = 3
+                errors, slow = ["demo unreadable area at 63%"], ["demo slow area at 62%"]
+            _job_update(job, buckets=buckets, pct=100, done_bytes=total, total_bytes=total)
+        else:
+            chunk = 4 * 1024 * 1024
+            with open("/dev/" + disk, "rb", buffering=0) as f:
+                pos = 0
+                while pos < total and not job["cancel"]:
+                    t0 = time.time()
+                    try:
+                        data = f.read(chunk)
+                    except OSError as e:
+                        data = b""
+                        b = min(99, int(pos * 100 / total)) if total else 0
+                        buckets[b] = 3; errors.append(f"{fmt_bytes(pos)}: {e}")
+                        f.seek(pos + chunk)
+                    if not data and not errors:
+                        break
+                    dt = time.time() - t0
+                    b = min(99, int(pos * 100 / total)) if total else 0
+                    if buckets[b] == 0:
+                        buckets[b] = 2 if dt > 2 else 1
+                        if dt > 2:
+                            slow.append(f"{fmt_bytes(pos)} took {dt:.1f}s")
+                    pos += chunk
+                    _job_update(job, buckets=list(buckets), done_bytes=min(pos, total),
+                                total_bytes=total,
+                                pct=int(min(pos, total) * 100 / total) if total else 0)
+        audit("disk.surface-scan", disk)
+        return {"message": f"Surface scan /dev/{disk}: "
+                f"{'no errors' if not errors else str(len(errors)) + ' error area(s)'}"
+                f"{', ' + str(len(slow)) + ' slow area(s)' if slow else ''}. "
+                "Read-only scan — software cannot repair physical sectors; "
+                "image the disk first, then replace it if errors grow.",
+                "errors": errors[:50], "slow": slow[:50]}
+    return start_job("scan", f"Surface scan /dev/{disk}", fn)
+
+def image_plan(form):
+    """Validate capture input; return (plan, error). Pure — unit tested."""
+    src = form.get("source", "").strip()
+    dest = form.get("dest", "").strip()
+    mode = form.get("mode", "raw").strip()
+    comp = form.get("compression", "none").strip()
+    if not (DISK_RE.match(src) or PART_RE.match(src)):
+        return None, "source must be a disk or partition name (e.g. sdd or sdd1)"
+    if mode not in ("raw", "rescue", "used"):
+        return None, "mode must be raw, rescue or used"
+    if comp not in ("none", "gzip", "zstd"):
+        return None, "compression must be none, gzip or zstd"
+    if not IMAGE_RE.match(dest) or ".." in dest:
+        return None, "destination image path must be under /srv, /mnt, /home or /media (network mounts included)"
+    if not dest.lower().endswith(IMG_EXTS):
+        return None, "image filename should end .img / .raw / .img.gz / .img.zst"
+    if comp == "gzip" and not dest.endswith(".gz"):
+        dest += ".gz"
+    if comp == "zstd" and not dest.endswith(".zst"):
+        dest += ".zst"
+    return {"source": src, "dest": dest, "mode": mode, "compression": comp}, None
+
+def capture_action(form):
+    plan, err = image_plan(form)
+    if err:
+        return {"ok": False, "error": err}
+    src, dest = plan["source"], plan["dest"]
+    def fn(job):
+        total = _dev_size(re.sub(r"(p?\d+)$", "", src)) if DISK_RE.match(src) else 0
+        meta = {"source": "/dev/" + src, "mode": plan["mode"],
+                "compression": plan["compression"], "created": int(time.time()),
+                "tool": "KirraDisk " + VERSION}
+        if not DEMO:
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            if Path(dest).exists() and form.get("overwrite") != "1":
+                raise RuntimeError(f"{dest} already exists — tick overwrite or pick another name")
+        if plan["mode"] == "rescue" and not DEMO and shutil.which("ddrescue"):
+            mapfile = dest + ".mapfile"
+            rc, so, se = run(["ddrescue", "-f", "/dev/" + src, dest, mapfile], timeout=86400)
+            if rc != 0:
+                raise RuntimeError("ddrescue: " + (se or so)[:500])
+            meta["engine"] = "ddrescue (resumable, mapfile kept)"
+            result = {"bytes": Path(dest).stat().st_size}
+        elif plan["mode"] == "used" and not DEMO and shutil.which("partclone.ext4"):
+            rc, so, se = run(["partclone.ext4", "-c", "-s", "/dev/" + src, "-o", dest],
+                             timeout=86400)
+            if rc != 0:
+                raise RuntimeError("partclone: " + (se or so)[:500] +
+                                   " (used-block mode needs a supported filesystem partition)")
+            meta["engine"] = "partclone used-block"
+            result = {"bytes": Path(dest).stat().st_size}
+        else:
+            meta["engine"] = "built-in streaming copy" + \
+                (" (install gddrescue/partclone for rescue/used-block modes)"
+                 if plan["mode"] != "raw" and not DEMO else "")
+            result = _stream_copy(job, "/dev/" + src, dest, total, plan["compression"])
+            meta["sha256"] = result["sha256"]
+        meta["bytes"] = result["bytes"]
+        if not DEMO:
+            save_json(dest + ".json", meta)
+            if meta.get("sha256"):
+                Path(dest + ".sha256").write_text(
+                    f"{meta['sha256']}  {Path(dest).name}\n")
+        audit("image.capture", f"{src} -> {dest} {plan['mode']}")
+        return {"message": f"Image captured: {dest} ({fmt_bytes(result['bytes'])}, "
+                f"{meta['engine']}). Metadata + checksum saved beside it.",
+                "meta": meta}
+    return start_job("capture", f"Capture /dev/{src} → {dest}", fn)
+
+def _dest_disk_check(disk, confirm):
+    if not DISK_RE.match(disk or ""):
+        return "invalid destination disk"
+    if is_system_disk(disk):
+        return f"/dev/{disk} is the system disk — refusing. Boot rescue media to clone a system disk."
+    base = next((d for d in detect_disks() if d["name"] == disk), {})
+    if base.get("in_use") and "member" in base["in_use"]:
+        return f"/dev/{disk} is a {base['in_use']} — export/remove it from its pool first."
+    want = {f"ERASE /dev/{disk}", f"ERASE {disk}"}
+    if base.get("serial"):
+        want.add(base["serial"])
+    if (confirm or "").strip() not in want:
+        return f"Type ERASE /dev/{disk} (or the disk serial) to confirm — everything on it will be overwritten"
+    return None
+
+def restore_action(form):
+    image, disk = form.get("image", "").strip(), form.get("disk", "").strip()
+    if not IMAGE_RE.match(image) or ".." in image:
+        return {"ok": False, "error": "image path must be under /srv, /mnt, /home or /media"}
+    err = _dest_disk_check(disk, form.get("confirm", ""))
+    if err:
+        return {"ok": False, "error": err}
+    if not DEMO and not Path(image).exists():
+        return {"ok": False, "error": f"image {image} not found"}
+    def fn(job):
+        total = Path(image).stat().st_size if not DEMO else 2 * 1024**3
+        if not DEMO and total > _dev_size(disk) and not image.endswith((".gz", ".zst")):
+            raise RuntimeError("image is larger than the destination disk")
+        result = _stream_copy(job, image, "/dev/" + disk, total,
+                              decompress=image.endswith((".gz", ".zst")))
+        if not DEMO:
+            run(["sync"], timeout=120); run(["partprobe", "/dev/" + disk], timeout=30)
+        audit("image.restore", f"{image} -> {disk}")
+        return {"message": f"Restored {image} → /dev/{disk} ({fmt_bytes(result['bytes'])}). "
+                "Check boot settings/fstab UUIDs before first boot if this was a system disk."}
+    return start_job("restore", f"Restore {image} → /dev/{disk}", fn)
+
+def clone_action(form):
+    src, dst = form.get("source", "").strip(), form.get("disk", "").strip()
+    if not DISK_RE.match(src or ""):
+        return {"ok": False, "error": "invalid source disk"}
+    if src == dst:
+        return {"ok": False, "error": "source and destination are the same disk"}
+    err = _dest_disk_check(dst, form.get("confirm", ""))
+    if err:
+        return {"ok": False, "error": err}
+    def fn(job):
+        total = _dev_size(src)
+        if not DEMO and total > _dev_size(dst):
+            raise RuntimeError("destination disk is smaller than the source — "
+                               "capture a used-block image instead")
+        result = _stream_copy(job, "/dev/" + src, "/dev/" + dst, total)
+        if not DEMO:
+            run(["sync"], timeout=120); run(["partprobe", "/dev/" + dst], timeout=30)
+        audit("image.clone", f"{src} -> {dst}")
+        return {"message": f"Cloned /dev/{src} → /dev/{dst} ({fmt_bytes(result['bytes'])})."}
+    return start_job("clone", f"Clone /dev/{src} → /dev/{dst}", fn)
+
+def image_catalogue():
+    if DEMO:
+        return {"ok": True, "images": [
+            {"path": "/srv/tank/images/sdd-2026-12-25.img", "size": "2.0 TB",
+             "meta": {"source": "/dev/sdd", "mode": "rescue", "engine": "ddrescue"}}]}
+    images = []
+    for root in ("/srv", "/mnt", "/home", "/media"):
+        base = Path(root)
+        if not base.exists():
+            continue
+        for p in list(base.glob("*/*")) + list(base.glob("*")):
+            try:
+                if p.is_file() and p.name.lower().endswith(IMG_EXTS):
+                    images.append({"path": str(p), "size": fmt_bytes(p.stat().st_size),
+                                   "meta": load_json(str(p) + ".json", {})})
+            except OSError:
+                continue
+    return {"ok": True, "images": sorted(images, key=lambda x: x["path"])[:100]}
+
+def image_partitions(image):
+    if not IMAGE_RE.match(image or "") or ".." in image:
+        return {"ok": False, "error": "image path must be under /srv, /mnt, /home or /media"}
+    if DEMO:
+        return {"ok": True, "partitions": [
+            {"node": "p1", "start": 2048, "size": 1048576, "type": "EFI System"},
+            {"node": "p2", "start": 1050624, "size": 419430400, "type": "Linux filesystem"}]}
+    rc, so, se = run(["sfdisk", "-J", image], timeout=60)
+    try:
+        table = json.loads(so)["partitiontable"]
+        return {"ok": True, "label": table.get("label"),
+                "partitions": table.get("partitions", [])}
+    except Exception:
+        return {"ok": False, "error": "could not read partition table: " + (se or so)[:300]}
+
+def verify_action(form):
+    image = form.get("image", "").strip()
+    if not IMAGE_RE.match(image) or ".." in image:
+        return {"ok": False, "error": "image path must be under /srv, /mnt, /home or /media"}
+    def fn(job):
+        total = Path(image).stat().st_size if not DEMO else 1024**3
+        result = _stream_copy(job, image, _NullSink(), total,
+                              decompress=image.endswith((".gz", ".zst")))
+        meta = load_json(image + ".json", {}) if not DEMO else {}
+        want = meta.get("sha256")
+        verdict = "no stored checksum to compare" if not want else \
+                  "✅ checksum matches" if want == result["sha256"] else "❌ CHECKSUM MISMATCH"
+        return {"message": f"Verify {image}: sha256 {result['sha256'][:16]}… — {verdict}"}
+    return start_job("verify", f"Verify {image}", fn)
+
+class _NullSink:
+    def write(self, data):
+        return len(data)
+    def flush(self):
+        pass
+
+def extract_action(form):
+    """Mount image partition read-only (loop) and copy one file/folder out."""
+    image = form.get("image", "").strip()
+    rel = form.get("path", "").strip().lstrip("/")
+    dest = form.get("dest", "").strip()
+    try:
+        offset = int(form.get("offset") or 0)
+    except ValueError:
+        return {"ok": False, "error": "offset must be bytes (start sector × 512)"}
+    if not IMAGE_RE.match(image) or ".." in image or not IMAGE_RE.match(dest):
+        return {"ok": False, "error": "image and destination must be under /srv, /mnt, /home or /media"}
+    if not rel or ".." in rel.split("/"):
+        return {"ok": False, "error": "file path inside the image required (no ..)"}
+    if DEMO:
+        return {"ok": True, "message": f"DEMO simulated: mount -o loop,ro,offset={offset} "
+                f"{image} then copy {rel} → {dest}"}
+    if os.geteuid() != 0:
+        return {"ok": False, "error": "KirraDisk service is not running as root."}
+    mnt = Path("/run/kirradisk-extract")
+    mnt.mkdir(parents=True, exist_ok=True)
+    rc, so, se = run(["mount", "-o", f"loop,ro,noexec,nosuid,nodev,offset={offset}",
+                      image, str(mnt)], timeout=60)
+    if rc != 0:
+        return {"ok": False, "error": "mount failed: " + (se or so)[:400]}
+    try:
+        src = mnt / rel
+        if not src.exists():
+            return {"ok": False, "error": f"{rel} not found in image"}
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        target = Path(dest) / Path(rel).name
+        if src.is_dir():
+            shutil.copytree(src, target, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, target)
+        audit("image.extract", f"{image}:{rel} -> {dest}")
+        return {"ok": True, "message": f"Extracted {rel} → {target} (image mounted read-only)"}
+    finally:
+        run(["umount", str(mnt)], timeout=60)
+
+def imaging_action(form):
+    action = form.get("action", "")
+    if action == "scan":
+        return surface_scan_action(form)
+    if action == "capture":
+        return capture_action(form)
+    if action == "restore":
+        return restore_action(form)
+    if action == "clone":
+        return clone_action(form)
+    if action == "verify":
+        return verify_action(form)
+    if action == "extract":
+        return extract_action(form)
+    if action == "partitions":
+        return image_partitions(form.get("image", "").strip())
+    if action == "cancel":
+        with LOCK:
+            job = JOBS.get(form.get("job", ""))
+            if job:
+                job["cancel"] = True
+        return {"ok": bool(job), "message": "Cancel requested" if job else "job not found"}
+    return {"ok": False, "error": "unknown imaging action"}
+
+
 HELP_TOPICS = [
     ("getting-started", "Getting started", "Open https://<server>:8769 — a fresh install lands on the setup wizard (/setup): create your own KirraDisk admin account, or sign in with your Linux username/password (root/sudo/wheel = admin). Existing install? Sign in first, then open /setup to create a KirraDisk account. Test with spare disks first — pool creation and formatting erase selected disks, always with typed confirmation. KirraDisk never formats anything by itself."),
     ("disks", "Disk Manager & SMART", "Pick a disk to see model, serial, partitions and SMART health/temperature/power-on hours. Create/delete partitions, format ext4/btrfs/xfs/ntfs/vfat, mount/unmount, fsck check, run SMART short/long tests, or wipe a whole disk (type its name). The system disk is protected."),
     ("pools", "Pool wizard", "Select free disks, filesystem (btrfs/ZFS/ext4) and protection: Single, Mirror (2+), RAIDZ1/RAID5 (3+), RAID10 (4+). Btrfs pools mount with zstd:3 compression; ZFS with lz4, atime off, optional AES-256-GCM encryption. Type the pool name to confirm — disks are formatted."),
     ("zfs", "ZFS Manager", "Pool health/errors/fragmentation/last scrub, scrub scheduling, datasets with compression/quota/recordsize/atime, snapshots with schedule + keep-count retention, clone, rollback/destroy with typed confirmation. Snapshots live on the same pool — keep an off-site backup too."),
     ("btrfs", "Btrfs Manager", "Subvolumes, readonly snapshots in .kirra-snapshots with schedule/retention/rollback (previous kept as .pre-rollback), per-subvolume compression + defrag, quotas, scrub/balance scheduling, device add/remove/replace, send/receive replication to another pool or NAS mount."),
+    ("health", "Disk Health", "Health tab: Good/Caution/Bad verdict with plain-English reasons, full SMART table (reallocated/pending/uncorrectable highlighted), NVMe life/spare/media errors, temperature and power-on hours, history and change alerts. Caution/Bad = back up now, plan replacement. A read-only surface scan maps slow/unreadable areas; software cannot repair physical sectors — image first."),
+    ("imaging", "Imaging, clone & restore", "Imaging tab: capture a disk/partition image (raw, rescue via ddrescue for failing disks, used-block via partclone), optional gzip/zstd compression, checksum + metadata saved beside the image, destinations on local pools or mounted SMB/NFS shares. Restore/clone refuse the system disk and pool members and need typed ERASE /dev/<disk>. Browse an image's partitions, verify its checksum, extract files read-only. Golden rule: image first, recover from the image, never write back to the source."),
     ("troubleshooting", "Troubleshooting", "Disk missing: check cables/power, refresh, read journal logs. SMART warning: back up now and replace. Tool missing: install the named package for your distro (see README). Login fails: PAM account must exist; 5 failures = 5-minute lockout. Certificate warning is expected with the self-signed LAN certificate."),
 ]
 
@@ -771,7 +1296,7 @@ table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;bord
 input,select{background:#120d2e;color:#fff;border:1px solid #5546b8;border-radius:8px;padding:9px;margin:4px}
 label{font-size:13px;opacity:.9}.ok{color:#7dff9a}.bad{color:#ff8a8a}.muted{opacity:.75}
 pre{white-space:pre-wrap;background:#0d0920;padding:12px;border-radius:10px;overflow:auto}
-.login{max-width:400px;margin:8vh auto}.login input{width:100%}.eye{float:right;margin-top:-42px;
+.bar{height:14px;background:#120d2e;border-radius:7px;overflow:hidden}.bar i{display:block;height:100%;background:#f5c542}.verdict-Good{color:#7dff9a}.verdict-Caution{color:#ffd166}.verdict-Bad{color:#ff8a8a}.verdict-Unknown{color:#bbb}.sectormap{display:grid;grid-template-columns:repeat(20,1fr);gap:2px}.sectormap i{height:14px;border-radius:3px;background:#342a6e}.sectormap i.s1{background:#2e9e5b}.sectormap i.s2{background:#ffd166}.sectormap i.s3{background:#e5484d}.login{max-width:400px;margin:8vh auto}.login input{width:100%}.eye{float:right;margin-top:-42px;
 position:relative;background:none;border:none;color:#fff;cursor:pointer}"""
 
 LOGIN_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
@@ -812,6 +1337,7 @@ content="width=device-width,initial-scale=1"><title>KirraDisk</title><style>%s</
 <nav id=tabs></nav><main><div id=msg></div><section id=view>Loading…</section></main>
 <script>
 const TABS=[['dashboard','🏠 Dashboard'],['disks','💽 Disk Manager'],['wizard','🧙 Pool Wizard'],
+['health','❤️ Disk Health'],['imaging','📸 Imaging & Clone'],
 ['zfs','🗄️ ZFS Manager'],['btrfs','🌿 Btrfs Manager'],['help','❓ Help']];
 let tab='dashboard', DATA=null;
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -903,6 +1429,57 @@ function render(){$('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${
  <option>lzo</option><option>none</option></select><input name=quota placeholder="quota 500G">
  <select name=schedule><option>weekly</option><option>daily</option><option>monthly</option><option>off</option></select>
  <input name=confirm placeholder="type path to confirm"><button class="btn primary">Run</button></form></div>`})}
+
+ if(tab=='health'){api('/api/health').then(h=>{$('#view').innerHTML='<h2>❤️ Disk Health</h2>'+
+  h.disks.map(d=>`<div class=card><h3>/dev/${esc(d.disk)} — <span class="verdict-${esc(d.verdict)}">${esc(d.verdict)}</span></h3>
+  <p>${esc(d.model||'')} ${esc(d.size||'')} · ${esc(d.temp_c??'—')}°C · ${esc(d.power_on_hours??'—')} power-on hours
+  ${d.nvme&&d.nvme.percentage_used!=null?'· NVMe life used '+esc(d.nvme.percentage_used)+'%':''}</p>
+  <p>${d.reasons.map(esc).join('<br>')}</p>
+  ${d.alerts&&d.alerts.length?`<p class=bad>⚠️ ${d.alerts.map(esc).join('<br>')}</p>`:''}
+  ${d.attributes&&d.attributes.length?`<table><tr><th>ID</th><th>Attribute</th><th>Value</th><th>Worst</th><th>Thresh</th><th>Raw</th></tr>
+  ${d.attributes.map(a=>`<tr${a.watch&&a.raw>0?' class=bad':''}><td>${a.id}</td><td>${esc(a.name)}</td><td>${a.value}</td><td>${a.worst}</td><td>${a.thresh}</td><td>${a.raw}</td></tr>`).join('')}</table>`:''}
+  <p class=muted>History: ${(d.history||[]).map(x=>esc(x.verdict)+' '+(x.temp_c??'—')+'°C').join(' · ')}</p>
+  <form onsubmit="return act(this,'imaging')"><input type=hidden name=action value=scan>
+  <input type=hidden name=disk value="${esc(d.disk)}">
+  <button class=btn>🔍 Read-only surface scan</button></form></div>`).join('')})}
+ if(tab=='imaging'){Promise.all([api('/api/images'),api('/api/jobs')]).then(([im,jb])=>{
+  $('#view').innerHTML=`<h2>📸 Imaging, Clone &amp; Restore</h2>
+  <div class=card><h3>Jobs</h3>${jb.jobs.map(j=>`<p><b>${esc(j.title)}</b> — ${esc(j.state)} ${j.pct}% ${esc(j.speed||'')}
+  <span class=bar><i style="width:${j.pct}%"></i></span>${esc(j.message||'')}
+  ${j.buckets&&j.buckets.length?`<span class=sectormap>${j.buckets.map(b=>`<i class="s${b}"></i>`).join('')}</span>`:''}
+  ${j.state=='running'?`<form style="display:inline" onsubmit="return act(this,'imaging')">
+  <input type=hidden name=action value=cancel><input type=hidden name=job value="${j.id}">
+  <button class=btn>Cancel</button></form>`:''}</p>`).join('')||'No jobs yet'}
+  <button class=btn onclick="render()">↻ Refresh progress</button></div>
+  <div class=card><h3>Capture image</h3><form onsubmit="return act(this,'imaging')">
+  <input type=hidden name=action value=capture>
+  <label>Source</label><select name=source>${DATA.disks.map(d=>`<option>${d.name}</option>`).join('')}</select>
+  <label>Mode</label><select name=mode><option>raw</option><option>rescue</option><option>used</option></select>
+  <label>Compression</label><select name=compression><option>none</option><option>zstd</option><option>gzip</option></select>
+  <input name=dest size=42 placeholder="/srv/tank/images/sdd.img" required>
+  <label><input type=checkbox name=overwrite value=1> overwrite</label>
+  <button class="btn primary">Capture</button></form>
+  <p class=muted>Rescue = ddrescue for failing disks (resumable). Used = partclone used-block (partition).
+  Destination may be a pool or mounted SMB/NFS share. Checksum + metadata saved beside the image.</p></div>
+  <div class=card><h3>Image catalogue</h3>${im.images.map(i=>`<p>📦 ${esc(i.path)} (${esc(i.size)})
+  ${i.meta&&i.meta.source?'· from '+esc(i.meta.source):''}</p>`).join('')||'No images found under /srv /mnt /home /media'}
+  <form onsubmit="return act(this,'imaging')"><select name=action><option>verify</option>
+  <option>partitions</option><option>extract</option></select>
+  <input name=image size=42 placeholder="/srv/tank/images/sdd.img">
+  <input name=path placeholder="file inside image"><input name=offset placeholder="offset bytes" size=12>
+  <input name=dest placeholder="/mnt/recovered"><button class=btn>Run</button></form>
+  <p class=muted>Extract mounts the image read-only. Offset = partition start sector × 512 (see partitions).</p></div>
+  <div class=card><h3>Restore image → disk</h3><form onsubmit="return act(this,'imaging')">
+  <input type=hidden name=action value=restore>
+  <input name=image size=42 placeholder="/srv/tank/images/sdd.img">
+  <label>Destination</label><select name=disk>${DATA.disks.map(d=>`<option>${d.name}</option>`).join('')}</select>
+  <input name=confirm placeholder="type ERASE /dev/sdX"><button class="btn primary">Restore</button></form></div>
+  <div class=card><h3>Clone disk → disk</h3><form onsubmit="return act(this,'imaging')">
+  <input type=hidden name=action value=clone>
+  <label>Source</label><select name=source>${DATA.disks.map(d=>`<option>${d.name}</option>`).join('')}</select>
+  <label>Destination</label><select name=disk>${DATA.disks.map(d=>`<option>${d.name}</option>`).join('')}</select>
+  <input name=confirm placeholder="type ERASE /dev/sdX"><button class="btn primary">Clone</button></form>
+  <p class=muted>System disk and pool members are refused as destinations.</p></div>`})}
  if(tab=='help'){api('/api/help').then(h=>{$('#view').innerHTML='<h2>❓ Help</h2>'+
   h.topics.map(t=>`<div class=card><h3>${esc(t.title)}</h3><p>${esc(t.body)}</p></div>`).join('')})}
 }
@@ -987,6 +1564,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(data)
         if path.startswith("/api/disk/"):
             return self._json(disk_detail(path.rsplit("/", 1)[-1]))
+        if path == "/api/health":
+            return self._json(health_all())
+        if path.startswith("/api/health/"):
+            return self._json(health_report(path.rsplit("/", 1)[-1]))
+        if path == "/api/jobs":
+            return self._json(jobs_list())
+        if path == "/api/images":
+            return self._json(image_catalogue())
         if path == "/api/zfs":
             return self._json(zfs_overview())
         if path == "/api/btrfs":
@@ -1050,7 +1635,8 @@ class Handler(BaseHTTPRequestHandler):
         if sess["role"] != "admin":
             return self._json({"ok": False, "error": "admin only — disk changes need root/sudo/wheel account"}, 403)
         routes = {"/api/disk": disk_action, "/api/pool-create": create_pool,
-                  "/api/pool": pool_action, "/api/zfs": zfs_action, "/api/btrfs": btrfs_action}
+                  "/api/pool": pool_action, "/api/zfs": zfs_action, "/api/btrfs": btrfs_action,
+                  "/api/imaging": imaging_action}
         if path in routes:
             return self._json(routes[path](form))
         return self._json({"ok": False, "error": "not found"}, 404)

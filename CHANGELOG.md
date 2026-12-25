@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — 25 Dec 2026 (Phase 1: health + imaging)
+- Disk Health tab: Good/Caution/Bad verdict with reasons, full SMART table,
+  NVMe life/spare/media errors, temperature/hours, history + change alerts.
+- Read-only surface scan with visual sector map, slow/error areas, progress.
+- Imaging & Clone tab: capture disk/partition image (raw / ddrescue rescue /
+  partclone used-block), gzip/zstd compression, SHA-256 + metadata sidecars,
+  image catalogue, verify, partition browse, read-only file extract,
+  restore and clone with system-disk/pool-member refusal + typed ERASE.
+- Background jobs with progress bar, speed and cancel. Installer adds
+  gddrescue, partclone, zstd, nvme-cli.
+
 ## 0.1.1 — 25 Dec 2026
 - First-run setup wizard (/setup, from login screen): create your own KirraDisk admin account or use a Linux account. Existing installs sign in first before creating an account.
 

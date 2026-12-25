@@ -25,17 +25,17 @@ case " ${ID:-} ${ID_LIKE:-} " in
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq python3 openssl util-linux smartmontools gdisk parted \
-      btrfs-progs xfsprogs dosfstools ntfs-3g libpam0g curl ca-certificates || true
+      btrfs-progs xfsprogs dosfstools ntfs-3g gddrescue partclone zstd nvme-cli libpam0g curl ca-certificates || true
     apt-get install -y -qq zfsutils-linux || echo "NOTE: ZFS not installed (enable contrib / install zfsutils-linux manually)"
     ;;
   *" fedora "*|*" rhel "*|*" centos "*)
     dnf install -y python3 openssl util-linux smartmontools gdisk parted \
-      btrfs-progs xfsprogs dosfstools ntfs-3g pam curl ca-certificates || true
+      btrfs-progs xfsprogs dosfstools ntfs-3g ddrescue partclone zstd nvme-cli pam curl ca-certificates || true
     dnf install -y zfs || echo "NOTE: ZFS needs OpenZFS repo: https://openzfs.github.io/openzfs-docs/Getting%20Started/Fedora/index.html"
     ;;
   *" arch "*)
     pacman -Sy --noconfirm python openssl util-linux smartmontools gptfdisk parted \
-      btrfs-progs xfsprogs dosfstools ntfs-3g pam curl ca-certificates || true
+      btrfs-progs xfsprogs dosfstools ntfs-3g ddrescue partclone zstd nvme-cli pam curl ca-certificates || true
     pacman -S --noconfirm zfs-utils || echo "NOTE: ZFS on Arch needs archzfs repo: https://github.com/archzfs/archzfs"
     ;;
   *) echo "Unknown distro '${ID:-?}' — install manually: python3 openssl smartmontools gdisk btrfs-progs zfs" ;;
