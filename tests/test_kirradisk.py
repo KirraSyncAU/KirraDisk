@@ -1,4 +1,4 @@
-import sys, unittest
+import pathlib, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app
@@ -49,6 +49,36 @@ class TestValidation(unittest.TestCase):
         rec = app.hash_pw("secret123")
         self.assertTrue(app.check_pw("secret123", rec))
         self.assertFalse(app.check_pw("wrong", rec))
+
+class SetupWizardTests(unittest.TestCase):
+    def test_setup_state(self):
+        self.assertEqual(app.setup_state({"pools":[]}),
+                         {"needs_setup":True,"fresh":True})
+        st=app.setup_state({"pools":[{"name":"tank"}]})
+        self.assertTrue(st["needs_setup"]); self.assertFalse(st["fresh"])
+        st=app.setup_state({"pools":[],"setup_done":True})
+        self.assertFalse(st["needs_setup"])
+    def test_create_own_admin(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            orig=(app.CONFIG_PATH,app.AUDIT_PATH,app.DEMO)
+            app.CONFIG_PATH=pathlib.Path(td)/"config.json"
+            app.AUDIT_PATH=pathlib.Path(td)/"audit.log"; app.DEMO=False
+            try:
+                self.assertFalse(app.create_own_admin("rasel","short","short")["ok"])
+                r=app.create_own_admin("rasel","longpassword","longpassword")
+                self.assertTrue(r["ok"])
+                self.assertEqual(app.authenticate("rasel","longpassword"),
+                                 ("admin","portal"))
+                self.assertEqual(app.authenticate("rasel","wrongpassword"),(None,None))
+                self.assertFalse(app.setup_state()["needs_setup"])
+            finally:
+                app.CONFIG_PATH,app.AUDIT_PATH,app.DEMO=orig
+    def test_wizard_pages(self):
+        src=pathlib.Path(app.__file__).read_text()
+        for tok in ("/setup","setup wizard","Create my KirraDisk admin account",
+                    "Use my Linux account"):
+            self.assertIn(tok,src)
 
 if __name__ == "__main__":
     unittest.main()

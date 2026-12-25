@@ -9,6 +9,14 @@ safe web UI for storage — without replacing their OS.
 ![KirraDisk dashboard](docs/screenshot-dashboard.svg)
 ![KirraDisk ZFS Manager](docs/screenshot-zfs.svg)
 
+## First-run setup wizard
+
+Open KirraDisk after installing: a fresh install lands on the **setup
+wizard** (`/setup`, linked from the login screen) — create your own
+KirraDisk admin account, or sign in with a Linux account
+(root/sudo/wheel = admin). Existing install? Sign in first, then open
+`/setup` to create a KirraDisk account.
+
 ## Features
 
 - **Disk Manager** — model/serial/size, partitions (create/delete), format

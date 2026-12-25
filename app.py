@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("KIRRADISK_CONFIG", ROOT / "config.json"))
 AUDIT_PATH = Path(os.environ.get("KIRRADISK_AUDIT", ROOT / "audit.log"))
@@ -178,6 +178,37 @@ def authenticate(username, password):
     if rec and username == rec.get("username") and rec.get("hash") and check_pw(password, rec):
         return "admin", "portal"
     return None, None
+
+# ---------------------------------------------------------- first-run setup
+# Rasel 25 Dec 2026: app setup wizard after installation / from the
+# login screen — create your own KirraDisk admin, or use a Linux
+# account. Unauthenticated creation only on a fresh install (no admin,
+# no pools, setup not done); existing installs sign in first.
+def setup_state(cfg=None):
+    cfg = config() if cfg is None else cfg
+    has_admin = bool((cfg.get("admin") or {}).get("hash"))
+    fresh = not has_admin and not cfg.get("pools") and not cfg.get("setup_done")
+    return {"needs_setup": not has_admin and not cfg.get("setup_done"),
+            "fresh": fresh}
+def create_own_admin(username, password, confirm):
+    username=(username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}",username):
+        return {"ok":False,"error":"Username: 2-32 letters, numbers, . _ or -"}
+    if len(password or "")<8:
+        return {"ok":False,"error":"Password must be at least 8 characters."}
+    if password!=confirm:
+        return {"ok":False,"error":"Passwords do not match — type the same password twice."}
+    cfg=config(); cfg["admin"]={"username":username, **hash_pw(password)}
+    cfg["setup_done"]=True
+    save_json(CONFIG_PATH,cfg)
+    try: os.chmod(CONFIG_PATH,0o600)
+    except OSError: pass
+    audit("setup.admin_created",username)
+    return {"ok":True,"username":username}
+def mark_setup_done():
+    cfg=config()
+    if not cfg.get("setup_done"):
+        cfg["setup_done"]=True; save_json(CONFIG_PATH,cfg)
 
 # ---------------------------------------------------------------- discovery
 DEMO_DISKS = [
@@ -718,7 +749,7 @@ def btrfs_action(form):
     return {"ok": False, "error": "unknown Btrfs action"}
 
 HELP_TOPICS = [
-    ("getting-started", "Getting started", "Open https://<server>:8769 and sign in with your Linux username/password (root/sudo/wheel = admin). Test with spare disks first — pool creation and formatting erase selected disks, always with typed confirmation. KirraDisk never formats anything by itself."),
+    ("getting-started", "Getting started", "Open https://<server>:8769 — a fresh install lands on the setup wizard (/setup): create your own KirraDisk admin account, or sign in with your Linux username/password (root/sudo/wheel = admin). Existing install? Sign in first, then open /setup to create a KirraDisk account. Test with spare disks first — pool creation and formatting erase selected disks, always with typed confirmation. KirraDisk never formats anything by itself."),
     ("disks", "Disk Manager & SMART", "Pick a disk to see model, serial, partitions and SMART health/temperature/power-on hours. Create/delete partitions, format ext4/btrfs/xfs/ntfs/vfat, mount/unmount, fsck check, run SMART short/long tests, or wipe a whole disk (type its name). The system disk is protected."),
     ("pools", "Pool wizard", "Select free disks, filesystem (btrfs/ZFS/ext4) and protection: Single, Mirror (2+), RAIDZ1/RAID5 (3+), RAID10 (4+). Btrfs pools mount with zstd:3 compression; ZFS with lz4, atime off, optional AES-256-GCM encryption. Type the pool name to confirm — disks are formatted."),
     ("zfs", "ZFS Manager", "Pool health/errors/fragmentation/last scrub, scrub scheduling, datasets with compression/quota/recordsize/atime, snapshots with schedule + keep-count retention, clone, rollback/destroy with typed confirmation. Snapshots live on the same pool — keep an off-site backup too."),
@@ -754,6 +785,23 @@ Open source · No limitations · No subscription.</p>
 <button class=eye type=button onclick="pw.type=pw.type=='password'?'text':'password'">👁</button>
 <p><button class="btn primary" style="width:100%%">Sign in</button></p></form>
 <p class=muted>%s</p></div></body></html>"""
+
+SETUP_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
+content="width=device-width,initial-scale=1"><title>KirraDisk setup wizard</title><style>%s</style></head>
+<body><div class="card login"><h1>💽 KirraDisk setup wizard</h1>
+<p class=muted>First time here? Choose how you will sign in.<br>
+Open source · No limitations · No subscription.</p>
+<p class=bad>%s</p>
+<div class=card><h3>👤 Create my KirraDisk admin account</h3>
+<p class=muted>Your own KirraDisk username/password — no Linux account needed.</p>
+<form method=post action=/setup>
+<label>Username</label><input name=username autocomplete=username required>
+<label>Password (8+ characters)</label><input type=password name=password autocomplete=new-password required>
+<label>Repeat password</label><input type=password name=confirm autocomplete=new-password required>
+<p><button class="btn primary" style="width:100%%">Create admin &amp; open KirraDisk</button></p></form></div>
+<div class=card><h3>🐧 Use my Linux account</h3>
+<p class=muted>Root/sudo/wheel Linux users are admins. <a href=/login>Go to login →</a></p></div>
+</div></body></html>"""
 
 APP_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
 content="width=device-width,initial-scale=1"><title>KirraDisk</title><style>%s</style></head><body>
@@ -913,8 +961,23 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         _token, sess = self._session()
         if path == "/login":
-            note = "Demo login: demo / demo" if DEMO else "Sign in with your Linux account."
+            if not DEMO and setup_state()["fresh"]:
+                return self._send(302, "", headers={"Location": "/setup", "Content-Length": "0"})
+            note = "Demo login: demo / demo" if DEMO else \
+                "Sign in with your Linux account or your KirraDisk account."
+            if not DEMO and setup_state()["needs_setup"]:
+                note += " Want your own KirraDisk account? Sign in first, then open /setup."
             return self._send(200, LOGIN_HTML % (CSS, html.escape(note)))
+        if path == "/setup":
+            st = setup_state()
+            if DEMO or (not st["needs_setup"] and not sess):
+                return self._send(302, "", headers={"Location": "/login", "Content-Length": "0"})
+            if not st["fresh"] and not sess:
+                return self._send(401, LOGIN_HTML % (CSS, html.escape(
+                    "This KirraDisk already has settings. Sign in with your "
+                    "Linux account first, then open /setup to create a "
+                    "KirraDisk account.")))
+            return self._send(200, SETUP_HTML % (CSS, ""))
         if not sess:
             return self._send(302, "", headers={"Location": "/login", "Content-Length": "0"})
         if path == "/":
@@ -935,6 +998,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         form = self._form()
+        if path == "/setup":
+            st = setup_state(); _t, sess0 = self._session()
+            if DEMO or (not st["needs_setup"] and not sess0):
+                return self._send(409, LOGIN_HTML % (CSS, "Setup is already done — please sign in."))
+            if not st["fresh"] and not sess0:
+                return self._send(401, LOGIN_HTML % (CSS, html.escape(
+                    "Sign in with your Linux account first, then open /setup.")))
+            r = create_own_admin(form.get("username",""), form.get("password",""),
+                                 form.get("confirm",""))
+            if not r["ok"]:
+                return self._send(400, SETUP_HTML % (CSS, html.escape(r["error"])))
+            token = secrets.token_urlsafe(24)
+            with LOCK:
+                SESSIONS[token] = {"user": r["username"], "role": "admin",
+                                   "expires": time.time() + 12 * 3600}
+            return self._send(302, "", headers={
+                "Location": "/", "Content-Length": "0",
+                "Set-Cookie": f"kirradisk={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200"})
         if path == "/login":
             user, pw = form.get("username", "").strip(), form.get("password", "")
             key = (user, self.client_address[0])
@@ -954,6 +1035,7 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS[token] = {"user": user, "role": role, "expires": time.time() + 12 * 3600}
                 FAILURES.pop(key, None)
             audit("login.ok", user)
+            if not DEMO: mark_setup_done()
             return self._send(302, "", headers={
                 "Location": "/", "Content-Length": "0",
                 "Set-Cookie": f"kirradisk={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200"})
