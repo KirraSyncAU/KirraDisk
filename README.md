@@ -6,6 +6,18 @@ KirraDisk is the standalone disk-management app from [KirraNAS OS](https://githu
 for people who already run Debian/Ubuntu, Fedora/RHEL or Arch and want a friendly,
 safe web UI for storage — without replacing their OS.
 
+## ⭐ Agent Actions (planned)
+
+Coming to KirraDisk, following KirraWatch: a visible **Agent Actions** log in
+the portal menu reporting every imaging, clone and wipe job in plain English,
+with expandable technical detail. Jobs will auto-create a Case and auto-close
+it only after checksum verification, with an **Action Needed** list for
+anything waiting on you. *Planned — not yet built.*
+
+Kirra family standard: bottom floating minimised menu dock — ☰ Menu, ↑ Top,
+⚠ Action Needed count in the dock and at the top of the menu, logo click to
+top/overview, and resolved/closed items clear from Action Needed.
+
 ![KirraDisk dashboard](docs/screenshot-dashboard.svg)
 ![KirraDisk ZFS Manager](docs/screenshot-zfs.svg)
 
