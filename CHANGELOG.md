@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Help → ⭐ About (Kirra standard, no separate About tab): version/build, repository + organisation, releases/updates, changelog, issue link, credit, MIT, KirraSyncAU@gmail.com, Copy system info (no secrets). Small version in header/footer, click → About.
+
 ## 0.2.0 — 25 Dec 2026 (Phase 1: health + imaging)
 - Disk Health tab: Good/Caution/Bad verdict with reasons, full SMART table,
   NVMe life/spare/media errors, temperature/hours, history + change alerts.

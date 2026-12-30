@@ -125,3 +125,13 @@ class Phase1Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestHelpAbout(unittest.TestCase):
+    def test_help_about_standard(self):
+        html = app.APP_HTML
+        for needle in ("Help → About", "⭐ About KirraDisk", "Copy system info",
+                       "Rasel Mahmud", "Ashi and Arizrah", "KirraSyncAU@gmail.com",
+                       "github.com/KirraSyncAU/KirraDisk/releases",
+                       "github.com/KirraSyncAU/KirraDisk/issues", "verChip", "footVer"):
+            self.assertIn(needle, html)
+        self.assertNotIn("['about'", html)  # no separate About tab

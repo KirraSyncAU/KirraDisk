@@ -1332,19 +1332,23 @@ APP_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport
 content="width=device-width,initial-scale=1"><title>KirraDisk</title><style>%s</style></head><body>
 <header><div style="font-size:34px">💽</div><div><h1>KirraDisk</h1>
 <div class=sub>One place for disks, pools, ZFS &amp; Btrfs — Essential Eight aligned</div></div>
-<div style="margin-left:auto" id=who></div><form method=post action=/logout>
+<button class=btn id=verChip style="margin-left:auto;padding:4px 10px;font-size:12px" title="Help → About" onclick="openAbout()">KirraDisk</button><div id=who></div><form method=post action=/logout>
 <button class=btn>Sign out</button></form></header>
 <nav id=tabs></nav><main><div id=msg></div><section id=view>Loading…</section></main>
+<footer style="text-align:center;padding:14px"><button class=btn id=footVer style="padding:4px 10px;font-size:12px" title="Help → About" onclick="openAbout()">KirraDisk · KirraSyncAU</button></footer>
 <script>
 const TABS=[['dashboard','🏠 Dashboard'],['disks','💽 Disk Manager'],['wizard','🧙 Pool Wizard'],
 ['health','❤️ Disk Health'],['imaging','📸 Imaging & Clone'],
 ['zfs','🗄️ ZFS Manager'],['btrfs','🌿 Btrfs Manager'],['help','❓ Help']];
 let tab='dashboard', DATA=null;
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function openAbout(){tab='help';render()}
+function copySysInfo(btn){const t=['App: KirraDisk','Version: '+(DATA?DATA.version:''),'Build: '+(DATA?DATA.version:''),'Browser: '+navigator.userAgent,'Language: '+navigator.language,'Platform: '+(navigator.platform||'')].join('\n');(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>{if(btn)btn.textContent='✓ Copied — no passwords or tokens'}).catch(()=>{const p=document.createElement('pre');p.textContent=t;if(btn)btn.after(p)})}
+function aboutCard(v){return `<div class=card id=about><h3>⭐ About KirraDisk</h3><p>Version <b>${esc(v)}</b> · Build ${esc(v)} · Open source, no limitations, no subscription.</p><p>Concept, idea and project management — <b>Rasel Mahmud</b> (founder). Developers: <b>Ashi and Arizrah</b> on his team.</p><p>🌐 Repository: <a href="https://github.com/KirraSyncAU/KirraDisk" target=_blank rel=noopener>github.com/KirraSyncAU/KirraDisk</a> · Organisation: <a href="https://github.com/KirraSyncAU" target=_blank rel=noopener>github.com/KirraSyncAU</a><br>⬇️ <a href="https://github.com/KirraSyncAU/KirraDisk/releases" target=_blank rel=noopener>Releases / updates</a> · 📜 <a href="https://github.com/KirraSyncAU/KirraDisk/blob/main/CHANGELOG.md" target=_blank rel=noopener>Changelog</a> · 🐛 <a href="https://github.com/KirraSyncAU/KirraDisk/issues" target=_blank rel=noopener>Report an issue</a></p><p>MIT licence. Copyright contact: KirraSyncAU@gmail.com.</p><p><button class=btn onclick=copySysInfo(this)>📋 Copy system info</button> <span class=muted>For issue reports — version + browser only, no passwords or tokens.</span></p></div>`}
 function msg(t,ok){$('#msg').innerHTML=t?`<div class="card ${ok?'ok':'bad'}"><pre>${esc(t)}</pre></div>`:''}
 async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(body)}:{});
  const d=await r.json(); if(body) msg(d.message||d.error||'',d.ok); return d}
-async function load(){DATA=await api('/api/overview');$('#who').textContent=DATA.user+' ('+DATA.role+') · '+DATA.hostname;
+async function load(){DATA=await api('/api/overview');$('#verChip').textContent='KirraDisk '+DATA.version;$('#footVer').textContent='KirraDisk '+DATA.version+' · KirraSyncAU';$('#who').textContent=DATA.user+' ('+DATA.role+') · '+DATA.hostname;
  $('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${tab==id?'active':''}" onclick="tab='${id}';render()">${label}</button>`).join('');render()}
 function diskCards(){return DATA.disks.map(d=>`<div class=card><h3>/dev/${esc(d.name)} ${d.in_use?'🔒':'🟢'}</h3>
 <p>${esc(d.model)}<br>${esc(d.size)} · ${esc(d.fstype||'unformatted')}<br>
@@ -1433,7 +1437,7 @@ function render(){$('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${
  if(tab=='health'){api('/api/health').then(h=>{$('#view').innerHTML='<h2>❤️ Disk Health</h2>'+
   h.disks.map(d=>`<div class=card><h3>/dev/${esc(d.disk)} — <span class="verdict-${esc(d.verdict)}">${esc(d.verdict)}</span></h3>
   <p>${esc(d.model||'')} ${esc(d.size||'')} · ${esc(d.temp_c??'—')}°C · ${esc(d.power_on_hours??'—')} power-on hours
-  ${d.nvme&&d.nvme.percentage_used!=null?'· NVMe life used '+esc(d.nvme.percentage_used)+'%':''}</p>
+  ${d.nvme&&d.nvme.percentage_used!=null?'· NVMe life used '+esc(d.nvme.percentage_used)+'%%':''}</p>
   <p>${d.reasons.map(esc).join('<br>')}</p>
   ${d.alerts&&d.alerts.length?`<p class=bad>⚠️ ${d.alerts.map(esc).join('<br>')}</p>`:''}
   ${d.attributes&&d.attributes.length?`<table><tr><th>ID</th><th>Attribute</th><th>Value</th><th>Worst</th><th>Thresh</th><th>Raw</th></tr>
@@ -1444,8 +1448,8 @@ function render(){$('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${
   <button class=btn>🔍 Read-only surface scan</button></form></div>`).join('')})}
  if(tab=='imaging'){Promise.all([api('/api/images'),api('/api/jobs')]).then(([im,jb])=>{
   $('#view').innerHTML=`<h2>📸 Imaging, Clone &amp; Restore</h2>
-  <div class=card><h3>Jobs</h3>${jb.jobs.map(j=>`<p><b>${esc(j.title)}</b> — ${esc(j.state)} ${j.pct}% ${esc(j.speed||'')}
-  <span class=bar><i style="width:${j.pct}%"></i></span>${esc(j.message||'')}
+  <div class=card><h3>Jobs</h3>${jb.jobs.map(j=>`<p><b>${esc(j.title)}</b> — ${esc(j.state)} ${j.pct}%% ${esc(j.speed||'')}
+  <span class=bar><i style="width:${j.pct}%%"></i></span>${esc(j.message||'')}
   ${j.buckets&&j.buckets.length?`<span class=sectormap>${j.buckets.map(b=>`<i class="s${b}"></i>`).join('')}</span>`:''}
   ${j.state=='running'?`<form style="display:inline" onsubmit="return act(this,'imaging')">
   <input type=hidden name=action value=cancel><input type=hidden name=job value="${j.id}">
@@ -1480,7 +1484,7 @@ function render(){$('#tabs').innerHTML=TABS.map(([id,label])=>`<button class="${
   <label>Destination</label><select name=disk>${DATA.disks.map(d=>`<option>${d.name}</option>`).join('')}</select>
   <input name=confirm placeholder="type ERASE /dev/sdX"><button class="btn primary">Clone</button></form>
   <p class=muted>System disk and pool members are refused as destinations.</p></div>`})}
- if(tab=='help'){api('/api/help').then(h=>{$('#view').innerHTML='<h2>❓ Help</h2>'+
+ if(tab=='help'){api('/api/help').then(h=>{$('#view').innerHTML='<h2>❓ Help</h2>'+aboutCard(h.version)+
   h.topics.map(t=>`<div class=card><h3>${esc(t.title)}</h3><p>${esc(t.body)}</p></div>`).join('')})}
 }
 load();
@@ -1577,7 +1581,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/btrfs":
             return self._json(btrfs_overview())
         if path == "/api/help":
-            return self._json({"topics": [{"id": i, "title": t, "body": b}
+            return self._json({"version": VERSION, "topics": [{"id": i, "title": t, "body": b}
                                           for i, t, b in HELP_TOPICS]})
         return self._json({"ok": False, "error": "not found"}, 404)
     def do_POST(self):
